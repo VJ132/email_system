@@ -55,8 +55,8 @@ class EmailServer:
             if frame == None:
                 continue
 
-            email_id, password, rest = self.split_data(frame[1:], 2)
             if frame[0:1] == ApplicationClientRequests.LOGIN:
+                email_id, password, rest = self.split_data(frame[1:], 2)
                 try:
                     mailbox_id = self.db_ctx.authenticate(email_id, password)
                     session_id = self.generate_session_id(mailbox_id, password)
@@ -66,7 +66,8 @@ class EmailServer:
                 except AuthenticationError:
                     await self.transport_ctx.write_frame(ApplicationServerResponses.INVALID_CREDS, client_identity_token)
 
-            if frame[0:1] == ApplicationClientRequests.REGISTER:
+            elif frame[0:1] == ApplicationClientRequests.REGISTER:
+                email_id, password, rest = self.split_data(frame[1:], 2)
                 try:
                     mailbox_id = self.db_ctx.create_client(email_id, password)
                     session_id = self.generate_session_id(mailbox_id, password)
@@ -75,7 +76,7 @@ class EmailServer:
                     self.active_sessions[session_id] = Session(mailbox_id)
                 except DuplicateClientError:
                     await self.transport_ctx.write_frame(ApplicationServerResponses.EMAIL_TAKEN, client_identity_token)
-
+            elif frame[0:1] == ApplicationClientRequests.
     async def start_serving(self):
         server_ctx = await asyncio.start_server(self.transport_ctx.handle_request, "localhost", 6969, family = socket.AF_INET6)
         print(f"LOG: Serving forever.")

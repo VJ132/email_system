@@ -34,11 +34,11 @@ The handshake derives six values at each endpoint:
 
 Each endpoint loads its ML-DSA-65 private seed from its local key directory or generates a new keypair when the helper treats the seed as unavailable. The corresponding public key is used to authenticate handshake messages.
 
-The client stores the server's ML-DSA public key in `keys/server/mldsa_public.key`. The server stores registered client public keys in token-named directories beneath `keys/clients/` and caches resolved keys in `client_key_journal`.
+The client stores the server's ML-DSA public key in `keys/server/mldsa_public.key`. The server stores registered client public keys in token-named directories beneath `keys/clients/` and reads the matching file from disk on each reconnect (the earlier in-memory `client_key_journal` cache no longer exists).
 
 ### Ephemeral key agreement
 
-Each call to `fetch_self_keys()` generates a fresh ML-KEM-768 keypair and a fresh X25519 keypair. These keypairs are used for the current handshake, not loaded as persistent identities.
+Each call to `fetch_self_keys()` (now in `shared/crypto.py`) generates a fresh ML-KEM-768 keypair and a fresh X25519 keypair; they are never loaded as persistent identities. The client calls it per connection. In the current server, `TransportServer.__init__` calls it once, so the server's ML-KEM and X25519 keypairs are reused across all handshakes until the process restarts; the per-handshake design described in this document is not what the latest commit does.
 
 ## 4. Server identity bootstrap and client registration
 

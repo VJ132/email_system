@@ -1,4 +1,4 @@
-# Email database API (`email_db.py`)
+# Email database API (`src/server/database/helpers/main.py`)
 
 Synchronous, storage-only SQLite layer for the email server. It contains **no
 networking, framing or encryption code** and does not use `asyncio`. The wire
@@ -69,7 +69,7 @@ CREATE TABLE email_frames (
 ```
 
 The listing above omits some `CHECK` clauses (type, length and range checks);
-`email_db._SCHEMA_SQL` is the authoritative text.
+`_SCHEMA_SQL` in the module is the authoritative text.
 
 **Relationships:** `clients 1—1 mailbox 1—N emails 1—N email_frames`, all with
 `ON DELETE CASCADE`. Deleting a client removes its mailbox, emails and frames.
@@ -163,7 +163,7 @@ Also usable as a context manager (`with EmailDatabase(...) as db:`).
 | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
 | `create_client(email_id: bytes, password: str \| bytes)` | `mailbox_id` (bytes)                                                                                            | `ValidationError`, `DuplicateClientError` |
 | `authenticate(email_id, password)`                       | `mailbox_id` (bytes)                                                                                            | `AuthenticationError`, `EmailDBError`     |
-| `mailbox_id_for(email_id)`                               | `hashlib.sha3_256(email_id).digest()`. Pure function, no DB access; also available as `email_db.mailbox_id_for` | `ValidationError`                         |
+| `mailbox_id_for(email_id)`                               | `hashlib.sha3_256(email_id).digest()`. Pure function, no DB access; also available as the module-level `mailbox_id_for` | `ValidationError`                         |
 | `delete_client(email_id)`                                | `None`; cascades to mailbox, emails, frames                                                                     | `ClientNotFoundError`                     |
 
 `create_client` inserts the client and its mailbox in one transaction.
@@ -226,7 +226,7 @@ subject, sent_at (str, UTC ISO-8601), completed (bool), sent_to_receiver
 All derive from `EmailDBError`. `str(exc)` never contains SQL, schema names, or
 credential details and is safe to log or map to a client-facing error code. The
 original `sqlite3` error is kept as `__cause__` and logged server-side through
-the `email_db` logger. Do not forward `__cause__` to clients.
+the module logger (`logging.getLogger(__name__)`). Do not forward `__cause__` to clients.
 
 | Exception                                            | Raised when                                                                                                         |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -310,7 +310,7 @@ import os
 import tempfile
 from datetime import datetime, timezone
 
-from email_db import AuthenticationError, EmailDatabase
+from server.database.helpers.main import AuthenticationError, EmailDatabase
 
 with tempfile.TemporaryDirectory() as tmp, EmailDatabase(os.path.join(tmp, "mail.db")) as db:
     # 1. Register and authenticate
@@ -364,3 +364,9 @@ sender  --frames-->  transport (decrypt/auth/frame)
                      transport --frames--> receiver
                          |  mark_email_sent()  (after delivery is confirmed)
 ```
+
+## Integration with the application layer
+
+`EmailServer` (`src/server/application/main.py`) opens `src/server/database/storage/email_system.db` and currently calls only `create_client()` (registration) and `authenticate()` (login), catching `DuplicateClientError` and `AuthenticationError`. The email functions (`create_email`, `append_email_frame`, `finalize_email`, `mark_email_sent`, `list_emails`, `iter_email_frames`, and so on) are not yet called by any network code.
+
+Notes for callers: the database accepts `email_id` and `password` of 1-1024 bytes, but the application wire format limits each to 255 bytes. Calls are synchronous; Argon2id hashing in `create_client()` and `authenticate()` blocks the calling thread, so async callers should run them off the event loop. `TransportServer` also constructs an unused `EmailDatabase` on the same file.

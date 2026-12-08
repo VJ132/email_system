@@ -60,7 +60,7 @@ The implementation generates a random 96-bit AES-GCM nonce for each frame. AES-G
 
 ### Counter lifecycle
 
-The counter is 64 bytes and increments as a big-endian integer. An explicit policy is needed for exhaustion and overflow. The client currently calls `write()` once per connection; if it later supports multiple calls on one stream, the advanced send counter must be retained in connection state between calls.
+The counter is 64 bytes and increments as a big-endian integer. An explicit policy is needed for exhaustion and overflow. Counters are held per connection in `TransportSession`, so repeated reads and writes on one stream advance them consistently.
 
 ### Key storage
 
@@ -68,11 +68,25 @@ The helper stores persistent ML-DSA private seeds and identity data in ordinary 
 
 ### Resource exhaustion and connection lifecycle
 
-The record format limits the size of one frame through its 24-bit header, but the receive loops accumulate a complete logical message without a separate aggregate size bound. Explicit frame/message limits, handshake and record read deadlines, and comprehensive failure cleanup are still needed for robust network operation.
+The record format limits one frame to about 16 MiB through its 24-bit header; after the header HMAC verifies, the receiver reads the declared length. Fragmentation is not implemented, and no aggregate or per-request limit is applied by the application. Explicit frame/message limits, handshake and record read deadlines, and comprehensive failure cleanup are still needed for robust network operation.
 
 ### Application-level replay
 
-The record counters protect sequencing within a negotiated session. They do not define idempotency or duplicate suppression for application operations submitted again in a new session. The email/application layer needs its own message identifiers and replay/duplication policy where required.
+The record counters protect sequencing within a negotiated session. They do not define idempotency or duplicate suppression for application operations submitted again in a new session. The email/application layer needs its own message identifiers and replay/duplication policy where required. Today a captured login request cannot be replayed within a session because of the counters, but a new session can resubmit it.
+
+### Server ephemeral key reuse
+
+The latest commit generates the server's ML-KEM-768 and X25519 keypairs once at start-up and reuses them for every client. Compromise of server process memory would expose the key material for all sessions established since start-up, which per-handshake ephemeral keys would avoid. Restore per-handshake generation.
+
+### Application layer: login and registration
+
+- **Device versus account identity.** The transport identity (device key) and the account (email ID and password) are not linked. Any registered device can attempt any account.
+- **Sessions.** Session IDs are random 32-byte values in server memory. Expiry is recorded but not enforced, sessions are not removed on disconnect, are not bound to a connection or transport identity, and no request currently requires them.
+- **Credential exposure.** The password is sent in cleartext inside the encrypted channel, so the server necessarily sees it before hashing (Argon2id at rest). The server currently prints every received frame, including the password, to standard output.
+- **Enumeration and guessing.** Login failures are uniform and the database performs a dummy derivation for unknown accounts, but registration reveals whether an email ID exists. There is no rate limiting or lockout.
+- **Availability.** Argon2id runs on the asyncio event loop and blocks all connections while it executes; malformed frames or unexpected database errors end the connection through an unhandled exception.
+- **Concurrent connections.** The server keys connections by identity token; a second connection from the same token replaces the first's session entry.
+- **Repository data.** The SQLite database file is committed to version control, including account hashes and salts.
 
 ### Confidentiality and metadata
 
@@ -82,20 +96,9 @@ Payload bytes are encrypted, but IP addresses, connection timing, traffic volume
 
 The current code does not provide:
 
-- A complete email application or mailbox storage model.
+- A complete email application: the storage layer exists, but submission, delivery, and retrieval are not connected to the network protocol.
 - An independently authenticated first-contact server key without out-of-band provisioning.
 - A formal proof of the custom handshake or record protocol.
 - A guarantee of availability under denial-of-service conditions.
 - Application-level replay protection or message-delivery guarantees.
 - A claim of post-quantum security for the entire protocol without review of the composition, implementation, and deployment.
-
-## 7. Appropriate project description
-
-Use descriptions such as:
-
-- Experimental hybrid post-quantum/classical encrypted transport.
-- Independent cryptographic engineering project.
-- Custom transport prototype using ML-KEM-768, X25519, ML-DSA-65, HKDF, and AES-256-GCM.
-- Security properties under active investigation.
-
-Avoid claims such as *unbreakable*, *bulletproof*, *quantum-proof*, *production-secure*, *formally secure*, or *TLS replacement*.
