@@ -1,6 +1,6 @@
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from shared.transport import TransportSession
-import crypto.helpers as crypto_helpers
+import shared.crypto as crypto_helpers
 import asyncio
 import socket
 import sys
@@ -99,59 +99,31 @@ class TransportClient:
         self.ctx.sending_counter = sen_counter_hkdf_ctx.derive(self.ctx.sending_aes_key)
         self.ctx.receiving_counter = rec_counter_hkdf_ctx.derive(self.ctx.receiving_aes_key)
 
-    async def read(self):
-        while True:
-            payload = b""
-            frame_count = 0
-            while True:
-                header = await self.ctx.reader.readexactly(3)
-                signature = await self.ctx.reader.readexactly(32)
-                self.ctx.receiving_counter = (int.from_bytes(self.ctx.receiving_counter, "big") + 1).to_bytes(64, "big")
-                crypto_helpers.verify_hmac_signature(self.ctx.receiving_hmac_key, header + self.ctx.receiving_counter, signature)
-                if header == self.STREAM_END:
-                    break
+    async def read_frame(self) -> None | bytes:
+        header = await self.ctx.reader.readexactly(3)
+        signature = await self.ctx.reader.readexactly(32)
+        self.ctx.receiving_counter = (int.from_bytes(self.ctx.receiving_counter, "big") + 1).to_bytes(64, "big")
+        crypto_helpers.verify_hmac_signature(self.ctx.receiving_hmac_key, header + self.ctx.receiving_counter, signature)
+        if header == self.STREAM_END:
+            return
 
-                encrypted_frame = await self.ctx.reader.readexactly(12 + int.from_bytes(header, "big"))
-                payload += crypto_helpers.decrypt_payload(self.ctx.receiving_aes_key, encrypted_frame, self.ctx.receiving_counter)
-                frame_count += 1
+        encrypted_frame = await self.ctx.reader.readexactly(12 + int.from_bytes(header, "big"))
+        return crypto_helpers.decrypt_payload(self.ctx.receiving_aes_key, encrypted_frame, self.ctx.receiving_counter)
 
-            print(f"Frames Received: {frame_count}\nPayload Length: {len(payload)}")
+    async def write_frame(self, data: bytes):
+        self.ctx.sending_counter = (int.from_bytes(self.ctx.sending_counter, "big") + 1).to_bytes(64, "big")
+        encrypted_frame = crypto_helpers.encrypt_payload(self.ctx.sending_aes_key, data, self.ctx.sending_counter)
 
-    async def write(self, data: bytes):
-        frame_count = 0
-        for i in range(0, len(data), self.MAX_DATA_BYTES_PER_FRAME):
-            self.ctx.sending_counter = (int.from_bytes(self.ctx.sending_counter, "big") + 1).to_bytes(64, "big")
-            encrypted_frame = crypto_helpers.encrypt_payload(self.ctx.sending_aes_key, data[i:i + self.MAX_DATA_BYTES_PER_FRAME], self.ctx.sending_counter)
-
-            header = (len(encrypted_frame) - 12).to_bytes(3, "big")
-            self.ctx.writer.write(header)
-            self.ctx.writer.write(crypto_helpers.generate_hmac_signature(self.ctx.sending_hmac_key, header + self.ctx.sending_counter))
-            self.ctx.writer.write(encrypted_frame)
-            await self.ctx.writer.drain()
-            frame_count += 1
+        header = (len(encrypted_frame) - 12).to_bytes(3, "big")
+        self.ctx.writer.write(header)
+        self.ctx.writer.write(crypto_helpers.generate_hmac_signature(self.ctx.sending_hmac_key, header + self.ctx.sending_counter))
+        self.ctx.writer.write(encrypted_frame)
+        await self.ctx.writer.drain()
 
         self.ctx.sending_counter = (int.from_bytes(self.ctx.sending_counter, "big") + 1).to_bytes(64, "big")
         self.ctx.writer.write(self.STREAM_END)
         self.ctx.writer.write(crypto_helpers.generate_hmac_signature(self.ctx.sending_hmac_key, self.STREAM_END + self.ctx.sending_counter))
-        await self.ctx.writer.drain()
-
-        print(f"Frames Sent: {frame_count}\nPayload Length: {len(data)}")
-
 
     async def connect(self):
         self.ctx.reader, self.ctx.writer = await asyncio.open_connection("localhost", 6969, family = socket.AF_INET6)
         await self.establish_symmetric_keys()
-        await self.write(b"A" * (self.MAX_DATA_BYTES_PER_FRAME + 1))
-        await self.read()
-
-def main():
-    transport_ctx = TransportClient()
-    try:
-        asyncio.run(transport_ctx.connect())
-    except asyncio.exceptions.IncompleteReadError:
-        print(f"CRITICAL: Server dropped connection unexpecteadly.")
-    except ConnectionRefusedError:
-        print(f"WARNING: Could'nt connect to the server.")
-
-if __name__ == "__main__":
-    main()
