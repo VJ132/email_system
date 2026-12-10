@@ -110,6 +110,12 @@ class TransportServer:
         except (ConnectionError, asyncio.IncompleteReadError):
             return
 
+    async def end_stream(self, client_identity_token: bytes):
+        self.connections[client_identity_token].sending_counter = (int.from_bytes(self.connections[client_identity_token].sending_counter, "big") + 1).to_bytes(64, "big")
+        self.connections[client_identity_token].writer.write(self.STREAM_END)
+        self.connections[client_identity_token].writer.write(crypto_helpers.generate_hmac_signature(self.connections[client_identity_token].sending_hmac_key, self.STREAM_END + self.connections[client_identity_token].sending_counter))
+        await self.connections[client_identity_token].writer.drain()
+
     async def read_frame(self, client_identity_token: bytes) -> bytes | None:
         header = await self.connections[client_identity_token].reader.readexactly(3)
         signature = await self.connections[client_identity_token].reader.readexactly(32)
@@ -121,7 +127,7 @@ class TransportServer:
         encrypted_frame = await self.connections[client_identity_token].reader.readexactly(12 + int.from_bytes(header, "big"))
         return crypto_helpers.decrypt_payload(self.connections[client_identity_token].receiving_aes_key, encrypted_frame, self.connections[client_identity_token].receiving_counter)
 
-    async def write_frame(self, frame_data: bytes, client_identity_token: bytes):
+    async def write_frame(self, frame_data: bytes | bytearray, client_identity_token: bytes):
         self.connections[client_identity_token].sending_counter = (int.from_bytes(self.connections[client_identity_token].sending_counter, "big") + 1).to_bytes(64, "big")
         encrypted_frame = crypto_helpers.encrypt_payload(self.connections[client_identity_token].sending_aes_key, frame_data, self.connections[client_identity_token].sending_counter)
 

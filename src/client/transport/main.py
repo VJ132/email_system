@@ -99,6 +99,12 @@ class TransportClient:
         self.ctx.sending_counter = sen_counter_hkdf_ctx.derive(self.ctx.sending_aes_key)
         self.ctx.receiving_counter = rec_counter_hkdf_ctx.derive(self.ctx.receiving_aes_key)
 
+    async def end_stream(self):
+        self.ctx.sending_counter = (int.from_bytes(self.ctx.sending_counter, "big") + 1).to_bytes(64, "big")
+        self.ctx.writer.write(self.STREAM_END)
+        self.ctx.writer.write(crypto_helpers.generate_hmac_signature(self.ctx.sending_hmac_key, self.STREAM_END + self.ctx.sending_counter))
+        await self.ctx.writer.drain()
+
     async def read_frame(self) -> None | bytes:
         header = await self.ctx.reader.readexactly(3)
         signature = await self.ctx.reader.readexactly(32)
@@ -119,10 +125,6 @@ class TransportClient:
         self.ctx.writer.write(crypto_helpers.generate_hmac_signature(self.ctx.sending_hmac_key, header + self.ctx.sending_counter))
         self.ctx.writer.write(encrypted_frame)
         await self.ctx.writer.drain()
-
-        self.ctx.sending_counter = (int.from_bytes(self.ctx.sending_counter, "big") + 1).to_bytes(64, "big")
-        self.ctx.writer.write(self.STREAM_END)
-        self.ctx.writer.write(crypto_helpers.generate_hmac_signature(self.ctx.sending_hmac_key, self.STREAM_END + self.ctx.sending_counter))
 
     async def connect(self):
         self.ctx.reader, self.ctx.writer = await asyncio.open_connection("localhost", 6969, family = socket.AF_INET6)

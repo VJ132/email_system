@@ -5,7 +5,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import hmac
 import os
 
-def encrypt_payload(key: bytes, payload: bytes, aad: bytes) -> bytes:
+def encrypt_payload(key: bytes, payload: bytes | bytearray, aad: bytes) -> bytes:
     nonce = bytearray(os.urandom(12))
 
     cipher_ctx = aead.AESGCM(key)

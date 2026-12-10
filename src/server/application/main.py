@@ -1,4 +1,7 @@
-from server.database.helpers.main import AuthenticationError, DuplicateClientError, EmailDatabase
+from hashlib import new
+from typing import clear_overloads
+
+from server.database.helpers.main import AuthenticationError, DuplicateClientError, EmailDatabase, EmailMetadata, EmailNotFoundError
 from shared.application_responses import ApplicationServerResponses
 from shared.application_requests import ApplicationClientRequests
 from cryptography.hazmat.primitives import hashes
@@ -48,10 +51,25 @@ class EmailServer:
 
         return (*ret, frame[i:])
 
+    @staticmethod
+    def serialize_metadata(metadata: EmailMetadata) -> bytes:
+        return len(metadata.from_bytes).to_bytes(1) + metadata.from_bytes + len(metadata.subject).to_bytes(2) + metadata.subject + metadata.sent_at.encode() # sent_at is 32 bytes
+
+    def validate_session_expiry(self, session_id: bytes) -> bool:
+        session = self.active_sessions.get(session_id)
+
+        if session is None:
+            return False
+
+        if session.expiry <= time.monotonic():
+            self.active_sessions.pop(session_id)
+            return False
+
+        return True
+
     async def handle_client(self, client_identity_token: bytes):
         while True:
             frame = await self.transport_ctx.read_frame(client_identity_token)
-            print(frame)
             if frame == None:
                 continue
 
@@ -76,7 +94,69 @@ class EmailServer:
                     self.active_sessions[session_id] = Session(mailbox_id)
                 except DuplicateClientError:
                     await self.transport_ctx.write_frame(ApplicationServerResponses.EMAIL_TAKEN, client_identity_token)
-            elif frame[0:1] == ApplicationClientRequests.
+
+            elif frame[0:1] == ApplicationClientRequests.SEND_EMAIL:
+                session_id = frame[1:33]
+                # Lazy session expiry check.
+                if not self.validate_session_expiry(session_id):
+                    await self.transport_ctx.write_frame(ApplicationServerResponses.SESSION_EXPIRED, client_identity_token)
+                else:
+                    await self.transport_ctx.write_frame(ApplicationServerResponses.SESSION_VALIDATED, client_identity_token)
+                    email_metadata = await self.transport_ctx.read_frame(client_identity_token)
+                    if email_metadata == None: continue
+
+                    to_id, from_id, rest = self.split_data(email_metadata, 2)
+                    try:
+                        new_email = self.db_ctx.create_email(
+                            self.db_ctx.mailbox_id_for(to_id),
+                            from_id,
+                            rest[2: 2 + int.from_bytes(rest[0:2])]
+                        )
+                        await self.transport_ctx.write_frame(ApplicationServerResponses.SEND_EMAIL_BODY, client_identity_token)
+                    except EmailNotFoundError:
+                        await self.transport_ctx.write_frame(ApplicationServerResponses.NON_EXISTENT_PEER, client_identity_token)
+                        continue
+
+                    try:
+                        while (frame := await self.transport_ctx.read_frame(client_identity_token)) is not None:
+                            self.db_ctx.append_email_frame(new_email.email_rowid, frame)
+                    except:
+                        self.db_ctx.delete_email(new_email.email_rowid)
+                        continue
+
+                    self.db_ctx.finalize_email(new_email.email_rowid)
+
+            elif frame[0:1] == ApplicationClientRequests.FETCH_HEADERS:
+                session_id = bytes(frame[1:33])
+                # Lazy session expiry check.
+                if not self.validate_session_expiry(session_id):
+                    await self.transport_ctx.write_frame(ApplicationServerResponses.SESSION_EXPIRED, client_identity_token)
+                    continue
+
+                await self.transport_ctx.write_frame(ApplicationServerResponses.SESSION_VALIDATED, client_identity_token)
+
+                out = bytearray()
+                max_size = self.transport_ctx.MAX_DATA_BYTES_PER_FRAME
+
+                try:
+                    for metadata in self.db_ctx.list_emails(self.active_sessions[session_id].mailbox_id, completed_only=True):
+                        serialized = self.serialize_metadata(metadata)
+                        offset = 0
+
+                        while offset < len(serialized):
+                            size = min(max_size - len(out), len(serialized) - offset)
+                            out.extend(serialized[offset:offset + size])
+                            offset += size
+
+                            if len(out) == max_size:
+                                await self.transport_ctx.write_frame(bytes(out), client_identity_token)
+                                out.clear()
+
+                    if out:
+                        await self.transport_ctx.write_frame(bytes(out), client_identity_token)
+                finally:
+                    await self.transport_ctx.end_stream(client_identity_token)
+
     async def start_serving(self):
         server_ctx = await asyncio.start_server(self.transport_ctx.handle_request, "localhost", 6969, family = socket.AF_INET6)
         print(f"LOG: Serving forever.")

@@ -5,4 +5,8 @@ class ApplicationServerResponses:
     REGISTRATION_SUCCESS = b"\x03"
     EMAIL_TAKEN = b"\x04"
 
+    SESSION_VALIDATED = b"\x05"
+    SESSION_EXPIRED = b"\x06"
 
+    SEND_EMAIL_BODY = b"\x07"
+    NON_EXISTENT_PEER = b"\x08"
