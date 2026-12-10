@@ -1,4 +1,5 @@
 keys/
 __pycache__/
-.db*
-
+*.db
+*.db-wal
+*.db-shm
