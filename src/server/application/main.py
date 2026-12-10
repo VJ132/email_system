@@ -1,7 +1,4 @@
-from hashlib import new
-from typing import clear_overloads
-
-from server.database.helpers.main import AuthenticationError, DuplicateClientError, EmailDatabase, EmailMetadata, EmailNotFoundError
+from server.database.helpers.main import AuthenticationError, ClientNotFoundError, DuplicateClientError, EmailDatabase, EmailMetadata, EmailNotFoundError
 from shared.application_responses import ApplicationServerResponses
 from shared.application_requests import ApplicationClientRequests
 from cryptography.hazmat.primitives import hashes
@@ -52,8 +49,29 @@ class EmailServer:
         return (*ret, frame[i:])
 
     @staticmethod
-    def serialize_metadata(metadata: EmailMetadata) -> bytes:
-        return len(metadata.from_bytes).to_bytes(1) + metadata.from_bytes + len(metadata.subject).to_bytes(2) + metadata.subject + metadata.sent_at.encode() # sent_at is 32 bytes
+    def serialize_metadata(metadata: "EmailMetadata") -> bytes:
+        sequence = metadata.sequence
+        from_len = len(metadata.from_bytes)
+        subject_len = len(metadata.subject)
+        sent_at = metadata.sent_at.encode("ascii")
+
+        if not 0 < sequence <= 0xFFFFFFFFFFFFFFFF:
+            raise ValueError("sequence must fit in 8 bytes")
+        if from_len > 0xFF:
+            raise ValueError("from_bytes exceeds 255 bytes")
+        if subject_len > 0xFFFF:
+            raise ValueError("subject exceeds 65535 bytes")
+        if len(sent_at) != 32:
+            raise ValueError("sent_at must be exactly 32 ASCII bytes")
+
+        return (
+            sequence.to_bytes(8, "big")
+            + from_len.to_bytes(1, "big")
+            + metadata.from_bytes
+            + subject_len.to_bytes(2, "big")
+            + metadata.subject
+            + sent_at
+        )
 
     def validate_session_expiry(self, session_id: bytes) -> bool:
         session = self.active_sessions.get(session_id)
@@ -113,7 +131,7 @@ class EmailServer:
                             rest[2: 2 + int.from_bytes(rest[0:2])]
                         )
                         await self.transport_ctx.write_frame(ApplicationServerResponses.SEND_EMAIL_BODY, client_identity_token)
-                    except EmailNotFoundError:
+                    except ClientNotFoundError:
                         await self.transport_ctx.write_frame(ApplicationServerResponses.NON_EXISTENT_PEER, client_identity_token)
                         continue
 
@@ -127,7 +145,7 @@ class EmailServer:
                     self.db_ctx.finalize_email(new_email.email_rowid)
 
             elif frame[0:1] == ApplicationClientRequests.FETCH_HEADERS:
-                session_id = bytes(frame[1:33])
+                session_id = frame[1:33]
                 # Lazy session expiry check.
                 if not self.validate_session_expiry(session_id):
                     await self.transport_ctx.write_frame(ApplicationServerResponses.SESSION_EXPIRED, client_identity_token)
@@ -156,6 +174,28 @@ class EmailServer:
                         await self.transport_ctx.write_frame(bytes(out), client_identity_token)
                 finally:
                     await self.transport_ctx.end_stream(client_identity_token)
+
+            elif frame[0:1] == ApplicationClientRequests.READ_EMAIL:
+                session_id = frame[1:33]
+                if not self.validate_session_expiry(session_id):
+                    await self.transport_ctx.write_frame(ApplicationServerResponses.SESSION_EXPIRED, client_identity_token)
+                    continue
+
+                await self.transport_ctx.write_frame(ApplicationServerResponses.SESSION_VALIDATED, client_identity_token)
+                try:
+                    sequence = int(frame[33:])
+                    await self.transport_ctx.write_frame(ApplicationServerResponses.STREAMING_EMAIL_BODY, client_identity_token)
+                    email_metadata = self.db_ctx.get_email(self.active_sessions[session_id].mailbox_id, sequence)
+                except (ValueError, EmailNotFoundError):
+                    await self.transport_ctx.write_frame(ApplicationServerResponses.INVALID_SEQUENCE_NUMBER, client_identity_token)
+                    continue
+
+                await self.transport_ctx.write_frame(b"from: " + email_metadata.from_bytes + b"\nsubject: " + email_metadata.subject + b"\n", client_identity_token)
+
+                for frame in self.db_ctx.iter_email_frames(email_metadata.email_rowid, require_completed=True):
+                    await self.transport_ctx.write_frame(frame, client_identity_token)
+
+                await self.transport_ctx.end_stream(client_identity_token)
 
     async def start_serving(self):
         server_ctx = await asyncio.start_server(self.transport_ctx.handle_request, "localhost", 6969, family = socket.AF_INET6)

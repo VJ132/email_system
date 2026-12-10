@@ -10,3 +10,6 @@ class ApplicationServerResponses:
 
     SEND_EMAIL_BODY = b"\x07"
     NON_EXISTENT_PEER = b"\x08"
+
+    STREAMING_EMAIL_BODY = b"\x09"
+    INVALID_SEQUENCE_NUMBER = b"\x0A"

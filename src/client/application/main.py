@@ -100,6 +100,7 @@ class EmailClient:
 
                 print("email body (when finished writing, hit enter with on a newline with `.`): ", end = "\r\n")
                 lines = []
+
                 while True:
                     line = input()
 
@@ -108,11 +109,35 @@ class EmailClient:
 
                     lines.append(line)
 
-                lines = ("\n".join(lines)).encode()
+                body = "\n".join(lines).encode("utf-8")
+
                 for i in range(0, len(lines), self.transport_ctx.MAX_DATA_BYTES_PER_FRAME):
-                    await self.transport_ctx.write_frame(lines[i:i+self.transport_ctx.MAX_DATA_BYTES_PER_FRAME])
+                    await self.transport_ctx.write_frame(body[i:i+self.transport_ctx.MAX_DATA_BYTES_PER_FRAME])
                 await self.transport_ctx.end_stream()
                 print("sent!")
+
+            elif command.lower()[:4] == "read":
+                if self.session_id == None or self.email_id == None:
+                    print("not logged in!")
+                    continue
+
+
+                await self.transport_ctx.write_frame(ApplicationClientRequests.READ_EMAIL + self.session_id + command[4:].encode())
+                response = await self.transport_ctx.read_frame()
+
+                if response == ApplicationServerResponses.SESSION_EXPIRED:
+                    print("session has expired, relogin.")
+                    continue
+
+                if response != ApplicationServerResponses.SESSION_VALIDATED:
+                    print("unexpected server response.")
+                    continue
+                if await self.transport_ctx.read_frame() == ApplicationServerResponses.INVALID_SEQUENCE_NUMBER:
+                    print("sequence number is invalid.")
+                    continue
+
+                while (frame := await self.transport_ctx.read_frame()) != None:
+                    print(frame.decode())
 
             elif command.lower() == "list":
                 if self.session_id == None or self.email_id == None:
@@ -137,6 +162,8 @@ class EmailClient:
                 subject = bytearray()
                 sent_at = bytearray()
                 malformed = False
+                sequence = None
+                sequence_data = bytearray()
 
                 while (frame := await self.transport_ctx.read_frame()) is not None:
                     # Cannot resync after a bad record, just drain to the end of the stream.
@@ -145,7 +172,15 @@ class EmailClient:
 
                     pos = 0
                     while pos < len(frame):
-                        if sender_len == None:
+                        if sequence == None:
+                            size = min(8 - len(sequence_data), len(frame) - pos)
+                            sequence_data.extend(frame[pos:pos + size])
+                            pos += size
+
+                            if len(sequence_data) == 8:
+                                sequence = int.from_bytes(sequence_data, "big")
+
+                        elif sender_len == None:
                             sender_len = frame[pos]
                             pos += 1
 
@@ -179,9 +214,10 @@ class EmailClient:
                                 except ValueError:
                                     malformed = True
                                     break
+                                print("No:", sequence, "| From:", sender.decode(errors="replace"), "| Subject:", subject.decode(errors="replace"), "| Sent:", sent_text)
 
-                                print("From:", sender.decode(errors="replace"), "| Subject:", subject.decode(errors="replace"), "| Sent:", sent_text)
-
+                                sequence = None
+                                sequence_data = bytearray()
                                 sender_len = None
                                 sender = bytearray()
                                 subject_len_data = bytearray()
@@ -192,6 +228,8 @@ class EmailClient:
                 # A finished record resets everything, so a non-None sender_len here means the stream was cut mid-record.
                 if malformed or sender_len != None:
                     print("malformed or truncated header stream.")
+            else:
+                print("command wasn't recognised.")
 
 async def main():
     transport_ctx = TransportClient()
@@ -199,7 +237,7 @@ async def main():
         await transport_ctx.connect()
         email_client_ctx = EmailClient(transport_ctx)
         print(f"WELCOME TO EMAIL SYSTEM, A CUSTOM EMAIL SYSTEM THAT USES PQC!")
-        print("COMMANDS: register | login | send | quit ")
+        print("COMMANDS: register | login | send | list | read [n] | quit ")
         await email_client_ctx.parse_and_exec()
     except asyncio.exceptions.IncompleteReadError:
         print(f"CRITICAL: Server dropped connection unexpecteadly.")

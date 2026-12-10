@@ -3,3 +3,4 @@ class ApplicationClientRequests:
     REGISTER = b"\x02"
     SEND_EMAIL = b"\x03"
     FETCH_HEADERS = b"\x04"
+    READ_EMAIL = b"\x05"
