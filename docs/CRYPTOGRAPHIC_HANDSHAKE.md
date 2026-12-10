@@ -2,18 +2,20 @@
 
 ## 1. Overview
 
-The handshake combines two independent ML-KEM-768 exchanges with one ephemeral X25519 exchange. Persistent ML-DSA-65 identity keys authenticate individual handshake messages. The two ML-KEM shared secrets are assigned to opposite traffic directions; the X25519 shared secret contributes to both directions.
+The handshake combines two ML-KEM-768 exchanges with one X25519 exchange. Persistent ML-DSA-65 identity keys sign individual public-key and handshake-value messages. The two KEM shared secrets are assigned to opposite traffic directions; the X25519 shared secret contributes to both directions.
 
-The handshake derives six values at each endpoint:
+The current implementation establishes six values at each endpoint:
 
-1. Sending AES-256-GCM key.
-2. Receiving AES-256-GCM key.
-3. Sending HMAC-SHA3-256 key.
-4. Receiving HMAC-SHA3-256 key.
-5. Sending initial 64-byte counter.
-6. Receiving initial 64-byte counter.
+1. Sending AES-256-GCM key (32 bytes).
+2. Receiving AES-256-GCM key (32 bytes).
+3. Sending HMAC-SHA3-256 key (32 bytes).
+4. Receiving HMAC-SHA3-256 key (32 bytes).
+5. Sending initial record counter (64 bytes).
+6. Receiving initial record counter (64 bytes).
 
-## 2. Primitive sizes
+This describes the implementation, not a formally reviewed handshake design.
+
+## 2. Primitive and message sizes
 
 | Value | Size |
 |---|---:|
@@ -24,58 +26,85 @@ The handshake derives six values at each endpoint:
 | X25519 shared secret | 32 bytes |
 | ML-DSA-65 public key | 1,952 bytes |
 | ML-DSA-65 signature | 3,309 bytes |
-| ML-DSA private seed used by the helper | 32 bytes |
+| ML-DSA private seed loaded by the helper | 32 bytes |
 | Per-peer salt | 16 bytes |
 | Client identity token | 64 bytes |
 
-## 3. Persistent and ephemeral identities
+## 3. Persistent identities and ephemeral key material
 
 ### Persistent ML-DSA identities
 
-Each endpoint loads its ML-DSA-65 private seed from its local key directory or generates a new keypair when the helper treats the seed as unavailable. The corresponding public key is used to authenticate handshake messages.
+Each endpoint loads an ML-DSA-65 private seed from its local `keys/` directory. If the helper cannot read the expected seed, it treats the value as unavailable, generates a new keypair, and writes a new seed. The corresponding public key authenticates handshake messages.
 
-The client stores the server's ML-DSA public key in `keys/server/mldsa_public.key`. The server stores registered client public keys in token-named directories beneath `keys/clients/` and reads the matching file from disk on each reconnect (the earlier in-memory `client_key_journal` cache no longer exists).
+The client keeps:
 
-### Ephemeral key agreement
+- Its private seed at `src/client/keys/self/mldsa_private.key`.
+- Its device identity token at `src/client/keys/self/identity_token.key` after registration.
+- The server's public-key pin at `src/client/keys/server/mldsa_public.key`.
 
-Each call to `fetch_self_keys()` (now in `shared/crypto.py`) generates a fresh ML-KEM-768 keypair and a fresh X25519 keypair; they are never loaded as persistent identities. The client calls it per connection. In the current server, `TransportServer.__init__` calls it once, so the server's ML-KEM and X25519 keypairs are reused across all handshakes until the process restarts; the per-handshake design described in this document is not what the latest commit does.
+The server keeps:
 
-## 4. Server identity bootstrap and client registration
+- Its private seed at `src/server/keys/self/mldsa_private.key`.
+- Each registered client public key at `src/server/keys/clients/<token hex>/mldsa_public.key`.
 
-### Server public-key bootstrap
+The server reads a client's public-key file when the client reconnects; the current source does not maintain an in-memory public-key journal.
 
-The client sends one status byte:
+### ML-KEM and X25519 key lifetimes
 
-- `0x00`: the client has a local server public-key pin.
-- `0x01`: the client does not have a local server public-key pin.
+The client calls `fetch_self_keys()` during each connection handshake. That helper generates a fresh client ML-KEM-768 keypair and fresh client X25519 keypair.
 
-When the server receives `0x01`, it sends its 1,952-byte ML-DSA-65 public key. The client stores the received public key for subsequent connections. This is Trust On First Use (TOFU); the initial key is not independently authenticated by this exchange.
+The server calls `fetch_self_keys()` once in `TransportServer.__init__`. Consequently, its ML-KEM-768 and X25519 keypairs are generated once per server process and reused by all handshakes until that process exits. The server keys are therefore **not ephemeral per connection**, despite the intended hybrid-handshake structure. This is a significant limitation and should be corrected before making forward-secrecy claims.
 
-### Client identity registration
+## 4. Server identity bootstrap and client device registration
 
-If the client already has an identity token, it sends `0x01 || identity_token` (65 bytes total). The server uses the token to find the registered client public key.
+### Server public-key bootstrap (TOFU)
 
-If the client has no token, it sends `0x00 || client_MLDSA_public_key` (1,953 bytes total). The server computes:
+The client first tells the server whether it already has a local server public-key pin:
+
+- `0x00`: the client has a stored pin.
+- `0x01`: the client has no stored pin.
+
+When the server receives `0x01`, it sends its 1,952-byte ML-DSA-65 public key. The client stores the received key for subsequent connections.
+
+This is Trust On First Use (TOFU). The key received on the first connection is not authenticated by an independent certificate, fingerprint, or trusted provisioning mechanism. A network attacker who can interfere with first contact may substitute the key.
+
+### Client device identity registration
+
+If the client already has an identity token, it sends:
+
+```text
+0x01 || identity_token (64 bytes)
+```
+
+The server uses the token to locate the previously registered ML-DSA public key. An unknown token is rejected by closing the connection.
+
+If the client has no token, it sends:
+
+```text
+0x00 || client_MLDSA_public_key (1,952 bytes)
+```
+
+The server creates a token:
 
 ```text
 identity_token = SHA3-512(client_MLDSA_public_key || random_64_bytes)
 ```
 
-The server returns:
+It sends:
 
 ```text
-identity_token (64 bytes) || ML-DSA-65 signature (3,309 bytes)
+identity_token (64 bytes) || signature (3,309 bytes)
 ```
 
-The signature context is:
+The signature is made by the server's ML-DSA key with context:
 
 ```text
 SERVER ASSIGNED IDENTITY TOKEN
 ```
 
-The client verifies the signature with its server public-key pin and stores the token.
+The client verifies this signature using its server public-key pin and stores the token. The server stores the client's public key in a directory named after the token's hexadecimal representation.
 
-## 5. Handshake message sequence
+## 5. Signed handshake message sequence
 
 ### Message 1 — Client ML-KEM public key
 
@@ -86,13 +115,13 @@ client_MLKEM_public_key (1,184 bytes)
 || MLDSA_signature (3,309 bytes)
 ```
 
-The signature is generated by the client's persistent ML-DSA identity key with context:
+The client signs the public key with its persistent ML-DSA identity and context:
 
 ```text
 CLIENT MLKEM768PublicKey
 ```
 
-The server verifies the signature using the public key associated with the identity token or the key just registered.
+The server verifies the signature using the public key registered for the device identity token.
 
 ### Message 2 — Server ML-KEM public key
 
@@ -109,13 +138,11 @@ The signature context is:
 SERVER MLKEM768PublicKey
 ```
 
-The client verifies it using the pinned server identity key.
+The client verifies it with the pinned server identity key.
 
 ### Message 3 — Server handshake values
 
-The server encapsulates to the client's ML-KEM public key. This produces server-to-client KEM shared secret **A** and ciphertext **ct_A**.
-
-The server sends the following signed payload:
+The server encapsulates to the client's ML-KEM public key, obtaining a server-to-client KEM secret **A** and ciphertext `ct_A`. It sends:
 
 ```text
 ct_A (1,088 bytes)
@@ -138,9 +165,7 @@ Z = X25519(client_X25519_private_key, server_X25519_public_key)
 
 ### Message 4 — Client handshake values
 
-The client encapsulates to the server's ML-KEM public key. This produces client-to-server KEM shared secret **B** and ciphertext **ct_B**.
-
-The client sends:
+The client encapsulates to the server's ML-KEM public key, obtaining a client-to-server KEM secret **B** and ciphertext `ct_B`. It sends:
 
 ```text
 ct_B (1,088 bytes)
@@ -161,21 +186,21 @@ The server verifies the signature, decapsulates `ct_B` to obtain **B**, and calc
 Z = X25519(server_X25519_private_key, client_X25519_public_key)
 ```
 
-Both endpoints should now have the same values **A**, **B**, **Z**, `server_salt`, and `client_salt`.
+Both endpoints derive matching directional material from **A**, **B**, **Z**, `server_salt`, and `client_salt`.
 
 ## 6. Hybrid secret mapping
 
 | Symbol | Meaning | Established by |
 |---|---|---|
-| **A** | Server-to-client KEM shared secret | Server encapsulates to client KEM public key; client decapsulates `ct_A` |
-| **B** | Client-to-server KEM shared secret | Client encapsulates to server KEM public key; server decapsulates `ct_B` |
-| **Z** | Common X25519 shared secret | Both endpoints calculate the same ephemeral Diffie–Hellman result |
+| **A** | Server-to-client KEM shared secret | Server encapsulates to the client ML-KEM public key; client decapsulates `ct_A` |
+| **B** | Client-to-server KEM shared secret | Client encapsulates to the server ML-KEM public key; server decapsulates `ct_B` |
+| **Z** | Common X25519 shared secret | Both sides calculate the same X25519 result |
 
-The directional key schedule uses `B || Z` for client-to-server keys and `A || Z` for server-to-client keys. The two KEM secrets are not interchanged between directions.
+The key schedule uses `B || Z` for client-to-server traffic and `A || Z` for server-to-client traffic.
 
 ## 7. Client HKDF derivations
 
-All lengths below are bytes. The `info` value is the literal ASCII label shown.
+All lengths are in bytes. The `info` entries are literal ASCII labels.
 
 | Client value | HKDF hash | Output | Salt | Info | Input key material |
 |---|---|---:|---|---|---|
@@ -199,19 +224,17 @@ The server uses the reverse sending/receiving roles.
 | Sending counter | SHA3-512 | 64 | `server_salt || client_salt` | `SERVER AAD COUNTER` | Server sending AES key |
 | Receiving counter | SHA3-512 | 64 | `client_salt || server_salt` | `CLIENT AAD COUNTER` | Server receiving AES key |
 
-The correspondence is:
+The directional correspondence is:
 
-| Direction | Client | Server |
+| Direction | Client state | Server state |
 |---|---|---|
 | Client → server | Sending AES/HMAC/counter | Receiving AES/HMAC/counter |
 | Server → client | Receiving AES/HMAC/counter | Sending AES/HMAC/counter |
 
-The counters are 64-byte HKDF outputs. The record layer increments the relevant counter before authenticating or encrypting each data frame and before authenticating the stream terminator.
-
 ## 9. Authentication boundaries and open design work
 
-The current signatures authenticate individual public keys and handshake-value payloads using distinct ML-DSA contexts. The current design does not include a transcript-bound Finished message or an explicit key-confirmation round trip. The full ordered handshake transcript is not incorporated into the HKDF input or a final confirmation value.
+The current code signs individual public keys and handshake-value payloads with distinct ML-DSA context strings. It does not include a transcript-bound Finished message or an explicit key-confirmation round trip. The full ordered handshake transcript is not incorporated into a final confirmation value. Protocol version negotiation and downgrade handling are also not specified.
 
-The first server-key bootstrap is TOFU. Stronger initial authentication requires an independently verified fingerprint, trusted provisioning, or another authenticated identity channel. Protocol version negotiation and downgrade handling also need an explicit design before deployment.
+The first server-key bootstrap uses TOFU, not an independent trust anchor. The server's ML-KEM and X25519 keys are reused across handshakes within one process. The key-storage helper does not implement a hardened key store, explicit file permissions, key rotation, or secure erasure.
 
-These are protocol design limitations, not claims about the strength of the underlying standardized primitives.
+These are limitations of the current protocol implementation. They are not claims about the security of the underlying standardized primitives.

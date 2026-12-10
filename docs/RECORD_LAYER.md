@@ -2,22 +2,20 @@
 
 ## 1. Overview
 
-After the handshake, each endpoint has separate directional AES-256-GCM keys, HMAC-SHA3-256 keys, and 64-byte counter state. Each application message is currently carried in exactly one data frame. The client follows each data frame with an authenticated stream terminator; the server does not send one.
+After the handshake, each endpoint holds separate directional AES-256-GCM keys, HMAC-SHA3-256 keys, and 64-byte record counters. The record layer transports one plaintext payload per `write_frame()` call. It does not fragment oversized payloads and does not automatically append a stream terminator after every frame.
+
+The application decides whether a sequence of frames forms a stream and calls `end_stream()` when that stream is complete. Simple request/response exchanges can consist of individual frames without a terminator.
 
 ## 2. Data-frame wire format
 
-The exact wire order is:
+A data record is written in this order:
 
 ```text
-+----------------------+-----------------------------+
-| Field                | Size                        |
-+----------------------+-----------------------------+
-| HEADER               | 3 bytes                     |
-| HMAC                 | 32 bytes                    |
-| NONCE                | 12 bytes                    |
-| CIPHERTEXT           | Variable                    |
-| GCM TAG              | 16 bytes                    |
-+----------------------+-----------------------------+
+HEADER (3 bytes)
+HMAC (32 bytes)
+NONCE (12 bytes)
+CIPHERTEXT (variable)
+GCM_TAG (16 bytes)
 ```
 
 Equivalent concatenation:
@@ -26,86 +24,89 @@ Equivalent concatenation:
 HEADER || HMAC || NONCE || CIPHERTEXT || GCM_TAG
 ```
 
-The 3-byte header is an unsigned big-endian integer. It contains the length of the AES-GCM ciphertext **including** its 16-byte tag, but **excluding** the 12-byte nonce. The encrypted frame body read by the receiver is therefore `12 + header_length` bytes.
+`HEADER` is an unsigned, big-endian 24-bit integer. It contains the length of the AES-GCM ciphertext **including the 16-byte GCM tag**, but **excluding the 12-byte nonce**. The receiver therefore reads `12 + int.from_bytes(HEADER, "big")` bytes for the encrypted body.
 
-## 3. Header authentication and sequence counter
+## 3. Header authentication and record counter
 
-For every data frame, the sender:
+For every data record, the sender:
 
-1. Increments its 64-byte directional counter by one, interpreted as a big-endian integer.
-2. Encrypts the plaintext using AES-256-GCM, with the incremented counter bytes as associated authenticated data (AAD).
-3. Sets the header to `len(encrypted_frame) - 12`, where `encrypted_frame` includes the nonce, ciphertext, and tag.
+1. Increments its 64-byte directional counter, interpreted as a big-endian integer.
+2. Encrypts the plaintext with AES-256-GCM, passing the incremented counter bytes as associated authenticated data (AAD).
+3. Creates a three-byte header containing `len(encrypted_frame) - 12`.
 4. Computes HMAC-SHA3-256 over:
 
-```text
-HEADER || COUNTER
-```
+   ```text
+   HEADER || COUNTER
+   ```
 
-5. Writes the header, 32-byte HMAC, and encrypted frame.
+5. Writes the header, HMAC, and encrypted frame.
 
 The receiver:
 
-1. Reads the 3-byte header and 32-byte HMAC.
+1. Reads the three-byte header and 32-byte HMAC.
 2. Increments its expected directional counter.
-3. Verifies the HMAC over `HEADER || COUNTER`.
-4. If the header is nonzero, reads the 12-byte nonce plus the declared encrypted-frame length.
-5. Decrypts and authenticates using AES-256-GCM with the same counter as AAD.
-6. Returns the plaintext of that frame to the caller (`read_frame()` returns `None` for a terminator).
+3. Verifies HMAC-SHA3-256 over `HEADER || COUNTER`.
+4. If the header is not the zero-valued stream terminator, reads the 12-byte nonce and the declared encrypted body length.
+5. Decrypts and authenticates the body using AES-GCM with the same counter as AAD.
+6. Returns the plaintext payload.
 
-HMAC authenticates the header and sequence number before the body is read. It does **not** cover the ciphertext bytes. AES-GCM separately authenticates the nonce/ciphertext/tag and the counter supplied as AAD.
+The HMAC authenticates the declared length and record counter before the receiver reads the body. It does **not** cover the ciphertext bytes; AES-GCM authenticates the nonce, ciphertext, tag, and counter AAD.
 
 ## 4. AES-GCM nonce
 
-The helper `encrypt_payload()` in `shared/crypto.py` creates a 12-byte nonce with `os.urandom(12)` for each frame. The nonce is transmitted in cleartext before the ciphertext and tag.
+`shared/crypto.py` creates a fresh 12-byte nonce using `os.urandom(12)` for each encrypted frame. The nonce is transmitted in cleartext before the ciphertext and tag.
 
-AES-GCM requires nonce uniqueness under a given key. The current implementation uses random nonces and does not maintain an explicit per-key nonce registry or deterministic nonce allocator. The nonce lifecycle and collision-risk policy therefore remain important design considerations, especially if the number of frames per traffic key grows.
+The current implementation does not maintain a per-key nonce registry or derive nonces deterministically from the record counter. AES-GCM requires nonce uniqueness for each key, so the random-nonce collision risk and maximum data volume per traffic key still need an explicit policy.
 
-## 5. Frame and message size
+## 5. Frame size and fragmentation
 
-The header is 24 bits, so the maximum value it can encode is `0xFFFFFF`.
-
-The current implementation defines:
+The header can encode values from `0` through `0xFFFFFF`. The source defines:
 
 ```python
 MAX_DATA_BYTES_PER_FRAME = 0xFFFFFF - 16
 ```
 
-The 16-byte GCM tag is included in the header length. The 12-byte nonce is excluded. Thus the configured maximum plaintext per frame is `0xFFFFFF - 16` bytes.
+This is 16,777,199 bytes of plaintext per frame. The 16-byte GCM tag is included in the header length; the 12-byte nonce is excluded.
 
-The current `write_frame()` sends one frame per call. It does **not** fragment larger data and does not check `MAX_DATA_BYTES_PER_FRAME`; a plaintext above the limit fails when the length is encoded into the 3-byte header. Earlier revisions fragmented and reassembled larger messages; that behavior was removed when the transport was separated from the application layer. Current application messages (login/registration) are well under 1 KiB.
+`write_frame()` does not check this configured maximum and does not split a large payload. It encodes the ciphertext-plus-tag length into three bytes. A payload that exceeds the representable range will fail when the header is converted to three bytes. Fragmentation, reassembly, and a transport-level maximum check are not implemented in the shared record API.
+
+The application does its own packing for the mailbox-header stream. The email-body send path also attempts client-side chunking, but its current loop uses the number of input lines rather than the encoded body's byte length. That does not reliably split large bodies; see [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
 
 ## 6. Authenticated stream terminator
 
-The terminator is:
+The stream terminator is a zero-length header followed by its HMAC:
 
 ```text
-00 00 00 || HMAC-SHA3-256(STREAM_END || COUNTER)
+00 00 00 || HMAC-SHA3-256(00 00 00 || COUNTER)
 ```
 
-where:
+It contains no nonce, ciphertext, or GCM tag.
 
-```python
-STREAM_END = b"\x00" * 3
-```
+The sender increments the sending counter, computes the HMAC over the three zero bytes and the updated counter, then writes the header and HMAC. The receiver increments its expected counter and verifies that HMAC before returning `None` from `read_frame()`.
 
-The sender increments the directional counter for the terminator, computes the HMAC over the zero-length header and that counter, then writes the 3-byte header and 32-byte HMAC. There is no nonce, ciphertext, or GCM tag for a terminator.
+`write_frame()` does not call `end_stream()` automatically. Current application usage is:
 
-The receiver increments its expected counter and verifies the HMAC before treating the zero header as a terminator. The terminator consumes a counter value just like a data frame.
+| Direction | Application exchange | Terminator behavior |
+|---|---|---|
+| Client → server | Login/registration request | One request frame; no explicit terminator |
+| Client → server | Send request and message metadata | Request frame and metadata frame; no terminator between them |
+| Client → server | Uploaded message body | One or more body frames, then client calls `end_stream()` |
+| Server → client | Login/registration or one status response | One response frame; no terminator |
+| Server → client | Mailbox-header listing | Zero or more payload frames, then server calls `end_stream()` |
+| Server → client | Message-body retrieval | Status/metadata/body frames, then server calls `end_stream()` on the successful path |
 
-In the current code the **client** appends a terminator after every frame it writes, and the **server** does not. The server's `read_frame()` therefore returns `None` once after each client frame, which the application loop skips. Client `read_frame()` expects exactly one frame per server response and no terminator.
+The server's top-level application loop skips a `None` returned when it is waiting for the next request. While receiving an email body, it instead treats `None` as the end of the body stream.
 
 ## 7. Counter state and record ordering
 
-Counters are independent for client-to-server and server-to-client traffic. The initial 64-byte values are derived by HKDF from the corresponding directional AES key and direction-specific salt ordering.
+Counters are independent for client-to-server and server-to-client traffic. HKDF derives each initial 64-byte value from the corresponding directional AES key and the direction-specific salt ordering described in [CRYPTOGRAPHIC_HANDSHAKE.md](CRYPTOGRAPHIC_HANDSHAKE.md).
 
-Each sender and receiver increments its own counter before processing a record. Since the counter is included in the HMAC input and is also used as GCM AAD, the receiver expects the next record in that direction. Old, duplicated, or skipped sequence values do not authenticate against the receiver's expected counter.
+Each sender and receiver increments its counter before processing a record. The counter is included in the HMAC input and is also supplied as AES-GCM AAD. The receiver therefore expects the next counter value in that direction. Reordered, repeated, or skipped record state does not match the receiver's expected HMAC input.
 
-Counter state is stored in the per-connection `TransportSession` object (`shared/transport.py`) on both client and server, so it persists across any number of reads and writes on one connection. This replaces the earlier arrangement in which the client `write()` did not return its advanced counter. Counter exhaustion/overflow still needs an explicit policy before long-lived or production use.
+The counters are stored in `TransportSession` (`src/shared/transport.py`) so state persists across calls on a connection. The current source does not define a counter-exhaustion or wraparound policy. A production protocol would need explicit limits and a rekey or connection-termination strategy.
 
-## 8. Current receive behavior
+## 8. TCP and record-layer responsibilities
 
-`read_frame()` on both sides reads the 3-byte header and 32-byte HMAC, increments the expected counter, verifies the HMAC, and then (for a nonzero header) reads and decrypts one frame body. Callers loop on it; the server application loop treats `None` as "skip". Frame counts and message assembly are no longer reported by the transport. Application-level dispatch is described in [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
+TCP provides an ordered byte stream. The record layer delimits each encrypted frame using the authenticated 24-bit header and checks directional record ordering using its counter state.
 
-## 9. TCP and record-layer responsibilities
-
-TCP provides an ordered byte stream and handles network packet retransmission. The record layer independently authenticates record metadata and checks the expected directional sequence state. The counter mechanism is not an application-level duplicate-request control: an application message deliberately submitted again inside a new valid session is a separate application-layer event.
+The record counter is not an application-level idempotency mechanism. A client can intentionally submit the same application operation again in a new valid session; the application layer has no general duplicate-request identifier or replay policy for such operations.
