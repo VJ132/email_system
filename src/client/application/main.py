@@ -78,11 +78,6 @@ class EmailClient:
                     print("not logged in!")
                     continue
 
-                await self.transport_ctx.write_frame(ApplicationClientRequests.SEND_EMAIL + self.session_id)
-                if await self.transport_ctx.read_frame() == ApplicationServerResponses.SESSION_EXPIRED:
-                    print("session has expired, relogin.")
-                    continue
-
                 to_id = input("to: ").encode()
                 if len(to_id) > 0xff:
                     print(f"length of email cannot exceed {0xff}!")
@@ -93,25 +88,37 @@ class EmailClient:
                     print(f"length of subject cannot exceed {0xffff}!")
                     continue
 
+                await self.transport_ctx.write_frame(ApplicationClientRequests.SEND_EMAIL + self.session_id)
+                if await self.transport_ctx.read_frame() == ApplicationServerResponses.SESSION_EXPIRED:
+                    print("session has expired, relogin.")
+                    continue
+
                 await self.transport_ctx.write_frame(len(to_id).to_bytes(1) + to_id + len(self.email_id).to_bytes() + self.email_id + len(subject).to_bytes(2) + subject)
+
+                if await self.transport_ctx.read_frame() == ApplicationServerResponses.INVALID_FROM_ID:
+                    print("you cannot impersonate someone else!")
+                    continue
 
                 if await self.transport_ctx.read_frame() == ApplicationServerResponses.NON_EXISTENT_PEER:
                     print(f"peer with email id {to_id.decode()} doesnt exist.")
+                    continue
 
-                print("email body (when finished writing, hit enter with on a newline with `.`): ", end = "\r\n")
-                lines = []
-
-                while True:
-                    line = input()
-
-                    if line == ".":
-                        break
-
-                    lines.append(line)
-
-                body = "\n".join(lines).encode("utf-8")
-
-                for i in range(0, len(lines), self.transport_ctx.MAX_DATA_BYTES_PER_FRAME):
+                # print("email body (press enter, type '.' on an empty line and press enter again to finish):", end="\r\n")
+                # lines = []
+                #
+                # while True:
+                #     line = input()
+                #
+                #     if line == ".":
+                #         break
+                #
+                #     lines.append(line)
+                #
+                # body = "\n".join(lines).encode()
+                #
+                body = b"A" * 0xFFFFFF
+                for i in range(0, len(body), self.transport_ctx.MAX_DATA_BYTES_PER_FRAME):
+                    print(i)
                     await self.transport_ctx.write_frame(body[i:i+self.transport_ctx.MAX_DATA_BYTES_PER_FRAME])
                 await self.transport_ctx.end_stream()
                 print("sent!")
@@ -132,6 +139,7 @@ class EmailClient:
                 if response != ApplicationServerResponses.SESSION_VALIDATED:
                     print("unexpected server response.")
                     continue
+
                 if await self.transport_ctx.read_frame() == ApplicationServerResponses.INVALID_SEQUENCE_NUMBER:
                     print("sequence number is invalid.")
                     continue

@@ -43,10 +43,10 @@ MAILBOX_ID_BYTES = 32  # SHA3-256 digest size
 SALT_BYTES = 16  # 128-bit random salt (RFC 9106 recommendation)
 
 # Sanity limits for *metadata* only. There is deliberately no body limit.
-MAX_EMAIL_ID_BYTES = 1024
-MAX_PASSWORD_BYTES = 1024
-MAX_FROM_BYTES = 1024
-MAX_SUBJECT_BYTES = 4096
+MAX_EMAIL_ID_BYTES = 2 ** 8 - 1
+MAX_PASSWORD_BYTES = 2 ** 8 - 1
+MAX_FROM_BYTES = 2 ** 8 - 1
+MAX_SUBJECT_BYTES = 2 ** 16 - 1
 MAX_LIST_LIMIT = 1000
 
 SCHEMA_VERSION = 1

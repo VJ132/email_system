@@ -14,6 +14,7 @@ class TransportServer:
     def __init__(self, app_handler):
         self.app_handler = app_handler
         self.MAX_DATA_BYTES_PER_FRAME = 0xffffff - 16
+        self.OFFLOAD_THRESHOLD = 1024 * 1024
         self.STREAM_END = b"\x00" * 3
         self.db_ctx = EmailDatabase(os.path.dirname(os.path.dirname(__file__)) + "/database/storage/email_system.db")
         self.connections: dict[bytes, TransportSession] = {}
@@ -125,11 +126,18 @@ class TransportServer:
             return
 
         encrypted_frame = await self.connections[client_identity_token].reader.readexactly(12 + int.from_bytes(header, "big"))
-        return crypto_helpers.decrypt_payload(self.connections[client_identity_token].receiving_aes_key, encrypted_frame, self.connections[client_identity_token].receiving_counter)
+
+        if len(encrypted_frame) - 16 >= self.OFFLOAD_THRESHOLD:
+            return await asyncio.to_thread(crypto_helpers.decrypt_payload, self.connections[client_identity_token].receiving_aes_key, encrypted_frame, self.connections[client_identity_token].receiving_counter)
+        else:
+            return crypto_helpers.decrypt_payload(self.connections[client_identity_token].receiving_aes_key, encrypted_frame, self.connections[client_identity_token].receiving_counter)
 
     async def write_frame(self, frame_data: bytes | bytearray, client_identity_token: bytes):
         self.connections[client_identity_token].sending_counter = (int.from_bytes(self.connections[client_identity_token].sending_counter, "big") + 1).to_bytes(64, "big")
-        encrypted_frame = crypto_helpers.encrypt_payload(self.connections[client_identity_token].sending_aes_key, frame_data, self.connections[client_identity_token].sending_counter)
+        if len(frame_data) >= self.OFFLOAD_THRESHOLD:
+            encrypted_frame = await asyncio.to_thread(crypto_helpers.encrypt_payload, self.connections[client_identity_token].sending_aes_key, frame_data, self.connections[client_identity_token].sending_counter)
+        else:
+            encrypted_frame = crypto_helpers.encrypt_payload(self.connections[client_identity_token].sending_aes_key, frame_data, self.connections[client_identity_token].sending_counter)
 
         header = (len(encrypted_frame) - 12).to_bytes(3, "big")
         self.connections[client_identity_token].writer.write(header)
@@ -144,7 +152,7 @@ class TransportServer:
         try:
             await self.app_handler(client_identity_token)
         except (asyncio.IncompleteReadError, ConnectionError):
-            print(f"LOG: Client {client_identity_token.hex()[:16]} disconnected")
+            print(f"LOG: Client {self.connections[client_identity_token].writer.get_extra_info("peername")} disconnected")
         finally:
             session = self.connections.get(client_identity_token)
             if session is not None and session.writer is writer:  # don't delete a newer session
