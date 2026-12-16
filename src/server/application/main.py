@@ -33,15 +33,9 @@ class EmailServer:
         i = 0
 
         for _ in range(split_count):
-            if i >= len(frame):
-                raise ValueError("Missing length header")
-
             byte_count = frame[i]
             start = i + 1
             end = start + byte_count
-
-            if end > len(frame):
-                raise ValueError("Incomplete payload")
 
             ret.append(frame[start:end])
             i = end
@@ -65,7 +59,7 @@ class EmailServer:
         )
 
     def validate_session_expiry(self, session_id: bytes) -> bool:
-        session = self.active_sessions.get(session_id)
+        session = self.active_sessions[session_id]
 
         if session is None:
             return False
@@ -164,11 +158,11 @@ class EmailServer:
                             offset += size
 
                             if len(out) == max_size:
-                                await self.transport_ctx.write_frame(bytes(out), client_identity_token)
+                                await self.transport_ctx.write_frame(out, client_identity_token)
                                 out.clear()
 
                     if out:
-                        await self.transport_ctx.write_frame(bytes(out), client_identity_token)
+                        await self.transport_ctx.write_frame(out, client_identity_token)
                 finally:
                     await self.transport_ctx.end_stream(client_identity_token)
 

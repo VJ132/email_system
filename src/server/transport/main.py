@@ -97,15 +97,16 @@ class TransportServer:
             sen_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, salt + client_salt, b"SERVER AAD COUNTER")
 
             self.connections[client_identity_token] = TransportSession()
-            self.connections[client_identity_token].reader = reader
-            self.connections[client_identity_token].writer = writer
+            connection_ctx = self.connections[client_identity_token]
+            connection_ctx.reader = reader
+            connection_ctx.writer = writer
 
-            self.connections[client_identity_token].sending_aes_key = sen_aes_hkdf_ctx.derive(mlkem_secret + x25519_shared_secret)
-            self.connections[client_identity_token].receiving_aes_key = rec_aes_hkdf_ctx.derive(client_mlkem_secret + x25519_shared_secret)
-            self.connections[client_identity_token].sending_hmac_key = sen_hmac_hkdf_ctx.derive(mlkem_secret + x25519_shared_secret)
-            self.connections[client_identity_token].receiving_hmac_key = rec_hmac_hkdf_ctx.derive(client_mlkem_secret + x25519_shared_secret)
-            self.connections[client_identity_token].sending_counter = sen_counter_hkdf_ctx.derive(self.connections[client_identity_token].sending_aes_key)
-            self.connections[client_identity_token].receiving_counter = rec_counter_hkdf_ctx.derive(self.connections[client_identity_token].receiving_aes_key)
+            connection_ctx.sending_aes_key = sen_aes_hkdf_ctx.derive(mlkem_secret + x25519_shared_secret)
+            connection_ctx.receiving_aes_key = rec_aes_hkdf_ctx.derive(client_mlkem_secret + x25519_shared_secret)
+            connection_ctx.sending_hmac_key = sen_hmac_hkdf_ctx.derive(mlkem_secret + x25519_shared_secret)
+            connection_ctx.receiving_hmac_key = rec_hmac_hkdf_ctx.derive(client_mlkem_secret + x25519_shared_secret)
+            connection_ctx.sending_counter = sen_counter_hkdf_ctx.derive(connection_ctx.sending_aes_key)
+            connection_ctx.receiving_counter = rec_counter_hkdf_ctx.derive(connection_ctx.receiving_aes_key)
 
             return client_identity_token
 
@@ -113,38 +114,41 @@ class TransportServer:
             return
 
     async def end_stream(self, client_identity_token: bytes):
-        self.connections[client_identity_token].sending_counter = (int.from_bytes(self.connections[client_identity_token].sending_counter, "big") + 1).to_bytes(64, "big")
-        self.connections[client_identity_token].writer.write(self.STREAM_END)
-        self.connections[client_identity_token].writer.write(crypto_helpers.generate_hmac_signature(self.connections[client_identity_token].sending_hmac_key, self.STREAM_END + self.connections[client_identity_token].sending_counter))
-        await self.connections[client_identity_token].writer.drain()
+        connection_ctx = self.connections[client_identity_token]
+        connection_ctx.sending_counter = (int.from_bytes(connection_ctx.sending_counter, "big") + 1).to_bytes(64, "big")
+        connection_ctx.writer.write(self.STREAM_END)
+        connection_ctx.writer.write(crypto_helpers.generate_hmac_signature(connection_ctx.sending_hmac_key, self.STREAM_END + connection_ctx.sending_counter))
+        await connection_ctx.writer.drain()
 
     async def read_frame(self, client_identity_token: bytes) -> bytes | None:
-        header = await self.connections[client_identity_token].reader.readexactly(3)
-        signature = await self.connections[client_identity_token].reader.readexactly(32)
-        self.connections[client_identity_token].receiving_counter = (int.from_bytes(self.connections[client_identity_token].receiving_counter, "big") + 1).to_bytes(64, "big")
-        crypto_helpers.verify_hmac_signature(self.connections[client_identity_token].receiving_hmac_key, header + self.connections[client_identity_token].receiving_counter, signature)
+        connection_ctx = self.connections[client_identity_token]
+        header = await connection_ctx.reader.readexactly(3)
+        signature = await connection_ctx.reader.readexactly(32)
+        connection_ctx.receiving_counter = (int.from_bytes(connection_ctx.receiving_counter, "big") + 1).to_bytes(64, "big")
+        crypto_helpers.verify_hmac_signature(connection_ctx.receiving_hmac_key, header + connection_ctx.receiving_counter, signature)
         if header == self.STREAM_END:
             return
 
-        encrypted_frame = await self.connections[client_identity_token].reader.readexactly(12 + int.from_bytes(header, "big"))
+        encrypted_frame = await connection_ctx.reader.readexactly(12 + int.from_bytes(header, "big"))
 
         if len(encrypted_frame) - 16 >= self.OFFLOAD_THRESHOLD:
-            return await asyncio.to_thread(crypto_helpers.decrypt_payload, self.connections[client_identity_token].receiving_aes_key, encrypted_frame, self.connections[client_identity_token].receiving_counter)
+            return await asyncio.to_thread(crypto_helpers.decrypt_payload, connection_ctx.receiving_aes_key, encrypted_frame, connection_ctx.receiving_counter)
         else:
-            return crypto_helpers.decrypt_payload(self.connections[client_identity_token].receiving_aes_key, encrypted_frame, self.connections[client_identity_token].receiving_counter)
+            return crypto_helpers.decrypt_payload(connection_ctx.receiving_aes_key, encrypted_frame, connection_ctx.receiving_counter)
 
     async def write_frame(self, frame_data: bytes | bytearray, client_identity_token: bytes):
-        self.connections[client_identity_token].sending_counter = (int.from_bytes(self.connections[client_identity_token].sending_counter, "big") + 1).to_bytes(64, "big")
+        connection_ctx = self.connections[client_identity_token]
+        connection_ctx.sending_counter = (int.from_bytes(connection_ctx.sending_counter, "big") + 1).to_bytes(64, "big")
         if len(frame_data) >= self.OFFLOAD_THRESHOLD:
-            encrypted_frame = await asyncio.to_thread(crypto_helpers.encrypt_payload, self.connections[client_identity_token].sending_aes_key, frame_data, self.connections[client_identity_token].sending_counter)
+            encrypted_frame = await asyncio.to_thread(crypto_helpers.encrypt_payload, connection_ctx.sending_aes_key, frame_data, connection_ctx.sending_counter)
         else:
-            encrypted_frame = crypto_helpers.encrypt_payload(self.connections[client_identity_token].sending_aes_key, frame_data, self.connections[client_identity_token].sending_counter)
+            encrypted_frame = crypto_helpers.encrypt_payload(connection_ctx.sending_aes_key, frame_data, connection_ctx.sending_counter)
 
         header = (len(encrypted_frame) - 12).to_bytes(3, "big")
-        self.connections[client_identity_token].writer.write(header)
-        self.connections[client_identity_token].writer.write(crypto_helpers.generate_hmac_signature(self.connections[client_identity_token].sending_hmac_key, header + self.connections[client_identity_token].sending_counter))
-        self.connections[client_identity_token].writer.write(encrypted_frame)
-        await self.connections[client_identity_token].writer.drain()
+        connection_ctx.writer.write(header)
+        connection_ctx.writer.write(crypto_helpers.generate_hmac_signature(connection_ctx.sending_hmac_key, header + connection_ctx.sending_counter))
+        connection_ctx.writer.write(encrypted_frame)
+        await connection_ctx.writer.drain()
 
     async def handle_request(self, reader, writer):
         client_identity_token = await self.establish_symmetric_keys(reader, writer)
@@ -155,7 +159,7 @@ class TransportServer:
         except (asyncio.IncompleteReadError, ConnectionError):
             print(f"LOG: Client {self.connections[client_identity_token].writer.get_extra_info("peername")} disconnected")
         finally:
-            session = self.connections.get(client_identity_token)
+            session = self.connections[client_identity_token]
             if session is not None and session.writer is writer:  # don't delete a newer session
                 del self.connections[client_identity_token]
             writer.close()
