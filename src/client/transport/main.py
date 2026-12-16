@@ -127,5 +127,5 @@ class TransportClient:
         await self.ctx.writer.drain()
 
     async def connect(self):
-        self.ctx.reader, self.ctx.writer = await asyncio.open_connection("localhost", 6969, family = socket.AF_INET6)
+        self.ctx.reader, self.ctx.writer = await asyncio.open_connection("2405:201:201f:70da:9cd2:74f6:1ec8:b106", 6969, family = socket.AF_INET6)
         await self.establish_symmetric_keys()

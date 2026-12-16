@@ -85,7 +85,7 @@ class EmailServer:
             if frame[0:1] == ApplicationClientRequests.LOGIN:
                 email_id, password, rest = self.split_data(frame[1:], 2)
                 try:
-                    mailbox_id = await asyncio.to_thread(self.db_ctx.authenticate, email_id, password)
+                    mailbox_id = await self.db_ctx.authenticate(email_id, password)
                     session_id = self.generate_session_id(mailbox_id, password)
 
                     await self.transport_ctx.write_frame(ApplicationServerResponses.AUTH_SUCCESS + session_id, client_identity_token)
@@ -96,7 +96,7 @@ class EmailServer:
             elif frame[0:1] == ApplicationClientRequests.REGISTER:
                 email_id, password, rest = self.split_data(frame[1:], 2)
                 try:
-                    mailbox_id = await asyncio.to_thread(self.db_ctx.create_client, email_id, password)
+                    mailbox_id = await self.db_ctx.create_client(email_id, password)
                     session_id = self.generate_session_id(mailbox_id, password)
 
                     await self.transport_ctx.write_frame(ApplicationServerResponses.REGISTRATION_SUCCESS + session_id, client_identity_token)
@@ -115,15 +115,15 @@ class EmailServer:
                     if email_metadata == None: continue
 
                     to_id, from_id, rest = self.split_data(email_metadata, 2)
-                    if await asyncio.to_thread(self.db_ctx.mailbox_id_for, from_id) != self.active_sessions[session_id].mailbox_id:
+                    if self.db_ctx.mailbox_id_for(from_id) != self.active_sessions[session_id].mailbox_id:
                         await self.transport_ctx.write_frame(ApplicationServerResponses.INVALID_FROM_ID, client_identity_token)
                         continue
 
                     await self.transport_ctx.write_frame(ApplicationServerResponses.FROM_ID_VALIDATED, client_identity_token)
 
                     try:
-                        new_email = await asyncio.to_thread(self.db_ctx.create_email,
-                            await asyncio.to_thread(self.db_ctx.mailbox_id_for, to_id),
+                        new_email = await self.db_ctx.create_email(
+                            self.db_ctx.mailbox_id_for(to_id),
                             from_id,
                             rest[2: 2 + int.from_bytes(rest[0:2])]
                         )
@@ -134,12 +134,12 @@ class EmailServer:
 
                     try:
                         while (frame := await self.transport_ctx.read_frame(client_identity_token)) != None:
-                            await asyncio.to_thread(self.db_ctx.append_email_frame, new_email.email_rowid, frame)
+                            await self.db_ctx.append_email_frame(new_email.email_rowid, frame)
                     except (EmailNotFoundError, EmailStateError):
-                        await asyncio.to_thread(self.db_ctx.delete_email, new_email.email_rowid)
+                        await self.db_ctx.delete_email(new_email.email_rowid)
                         continue
 
-                    await asyncio.to_thread(self.db_ctx.finalize_email, new_email.email_rowid)
+                    await self.db_ctx.finalize_email(new_email.email_rowid)
 
             elif frame[0:1] == ApplicationClientRequests.FETCH_HEADERS:
                 session_id = frame[1:33]
@@ -154,7 +154,7 @@ class EmailServer:
                 max_size = self.transport_ctx.MAX_DATA_BYTES_PER_FRAME
 
                 try:
-                    for metadata in await asyncio.to_thread(self.db_ctx.list_emails, self.active_sessions[session_id].mailbox_id, completed_only=True):
+                    for metadata in await self.db_ctx.list_emails(self.active_sessions[session_id].mailbox_id, completed_only=True):
                         serialized = self.serialize_metadata(metadata)
                         offset = 0
 
@@ -181,7 +181,7 @@ class EmailServer:
                 await self.transport_ctx.write_frame(ApplicationServerResponses.SESSION_VALIDATED, client_identity_token)
                 try:
                     sequence = int(frame[33:])
-                    email_metadata = await asyncio.to_thread(self.db_ctx.get_email, self.active_sessions[session_id].mailbox_id, sequence)
+                    email_metadata = await self.db_ctx.get_email(self.active_sessions[session_id].mailbox_id, sequence)
                     await self.transport_ctx.write_frame(ApplicationServerResponses.STREAMING_EMAIL_BODY, client_identity_token)
                 except (ValueError, EmailNotFoundError):
                     await self.transport_ctx.write_frame(ApplicationServerResponses.INVALID_SEQUENCE_NUMBER, client_identity_token)
@@ -189,7 +189,7 @@ class EmailServer:
 
                 await self.transport_ctx.write_frame(b"from: " + email_metadata.from_bytes + b"\nsubject: " + email_metadata.subject + b"\n", client_identity_token)
 
-                for frame in await asyncio.to_thread(self.db_ctx.iter_email_frames, email_metadata.email_rowid, require_completed=True):
+                async for frame in await self.db_ctx.iter_email_frames(email_metadata.email_rowid, require_completed=True):
                     await self.transport_ctx.write_frame(frame, client_identity_token)
 
                 await self.transport_ctx.end_stream(client_identity_token)

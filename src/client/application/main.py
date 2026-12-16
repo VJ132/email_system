@@ -103,22 +103,20 @@ class EmailClient:
                     print(f"peer with email id {to_id.decode()} doesnt exist.")
                     continue
 
-                # print("email body (press enter, type '.' on an empty line and press enter again to finish):", end="\r\n")
-                # lines = []
-                #
-                # while True:
-                #     line = input()
-                #
-                #     if line == ".":
-                #         break
-                #
-                #     lines.append(line)
-                #
-                # body = "\n".join(lines).encode()
-                #
-                body = b"A" * 0xFFFFFF
+                print("email body (press enter, type '.' on an empty line and press enter again to finish):", end="\r\n")
+                lines = []
+
+                while True:
+                    line = input()
+
+                    if line == ".":
+                        break
+
+                    lines.append(line)
+
+                body = "\n".join(lines).encode()
+
                 for i in range(0, len(body), self.transport_ctx.MAX_DATA_BYTES_PER_FRAME):
-                    print(i)
                     await self.transport_ctx.write_frame(body[i:i+self.transport_ctx.MAX_DATA_BYTES_PER_FRAME])
                 await self.transport_ctx.end_stream()
                 print("sent!")

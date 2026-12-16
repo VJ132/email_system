@@ -38,6 +38,7 @@ class TransportServer:
                     await writer.wait_closed()
                     return
             else:
+                print(f"LOG: Connection from {writer.get_extra_info('peername')}")
                 client_mldsa_public_bytes = await reader.readexactly(1952)
                 sha3_512_ctx = crypto_helpers.hashes.Hash(crypto_helpers.hashes.SHA3_512())
                 sha3_512_ctx.update(client_mldsa_public_bytes)
@@ -158,3 +159,4 @@ class TransportServer:
             if session is not None and session.writer is writer:  # don't delete a newer session
                 del self.connections[client_identity_token]
             writer.close()
+            await self.db_ctx.close()
