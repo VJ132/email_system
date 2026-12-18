@@ -5,6 +5,7 @@ import shared.crypto as crypto_helpers
 import asyncio
 import shutil
 import socket
+import time
 import sys
 import os
 
@@ -18,12 +19,20 @@ class TransportServer:
         self.STREAM_END = b"\x00" * 3
         self.db_ctx = EmailDatabase(os.path.dirname(os.path.dirname(__file__)) + "/database/storage/email_system.db")
         self.connections: dict[bytes, TransportSession] = {}
-        self.mlkem_private_key, self.mlkem_public_key, self.x25519_private_key, self.x25519_public_key, self.mldsa_private_key, self.mldsa_public_key, _ = crypto_helpers.fetch_self_keys(keys_dir + "self/")
 
     async def establish_symmetric_keys(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bytes | None:
+        mlkem_private_key, mlkem_public_key, x25519_private_key, x25519_public_key, mldsa_private_key, mldsa_public_key, _ = await asyncio.to_thread(crypto_helpers.fetch_self_keys, keys_dir + "self/")
         try:
+            # Send a handshake binding value
+            sha3_256_ctx = crypto_helpers.hashes.Hash(crypto_helpers.hashes.SHA3_256())
+            sha3_256_ctx.update(time.monotonic_ns().to_bytes(8))
+            sha3_256_ctx.update(os.urandom(32))
+            handshake_ctx = sha3_256_ctx.finalize()
+            writer.write(handshake_ctx)
+            await writer.drain()
+
             if await reader.readexactly(1) == b"\x01":
-                writer.write(self.mldsa_public_key.public_bytes_raw())
+                writer.write(mldsa_public_key.public_bytes_raw())
                 await writer.drain()
 
             if await reader.readexactly(1) == b"\x01":
@@ -42,21 +51,24 @@ class TransportServer:
                 client_mldsa_public_bytes = await reader.readexactly(1952)
                 sha3_512_ctx = crypto_helpers.hashes.Hash(crypto_helpers.hashes.SHA3_512())
                 sha3_512_ctx.update(client_mldsa_public_bytes)
-                sha3_512_ctx.update(os.urandom(64))
                 client_identity_token = sha3_512_ctx.finalize()
 
                 writer.write(client_identity_token)
-                writer.write(self.mldsa_private_key.sign(client_identity_token, b"SERVER ASSIGNED IDENTITY TOKEN"))
+                writer.write(mldsa_private_key.sign(client_identity_token, handshake_ctx + b"SERVER ASSIGNED IDENTITY TOKEN"))
                 await writer.drain()
 
-                client_mldsa_public_key = crypto_helpers.mldsa.MLDSA65PublicKey.from_public_bytes(client_mldsa_public_bytes)
-                os.makedirs(keys_dir + "clients/" + client_identity_token.hex(), exist_ok=True)
-                with open(keys_dir + "clients/" + client_identity_token.hex() + "/mldsa_public.key", "wb") as file:
-                    file.write(client_mldsa_public_bytes)
+                try:
+                    os.makedirs(keys_dir + "clients/" + client_identity_token.hex())
+                    with open(keys_dir + "clients/" + client_identity_token.hex() + "/mldsa_public.key", "wb") as file:
+                        file.write(client_mldsa_public_bytes)
+                except FileExistsError:
+                    pass
+                finally:
+                    client_mldsa_public_key = crypto_helpers.mldsa.MLDSA65PublicKey.from_public_bytes(client_mldsa_public_bytes)
 
             payload = await reader.readexactly(1184 + 3309)
             try:
-                client_mldsa_public_key.verify(payload[1184:], payload[:1184], b"CLIENT MLKEM768PublicKey")
+                client_mldsa_public_key.verify(payload[1184:], payload[:1184], handshake_ctx + b"CLIENT MLKEM768PublicKey")
                 client_mlkem_public_key = crypto_helpers.mlkem.MLKEM768PublicKey.from_public_bytes(payload[:1184])
             except crypto_helpers.crypto_exceptions.InvalidSignature:
                 print(f"CRITICAL: Signature verification failed while receiving client's mlkem public key, Dropping connection with {writer.get_extra_info("peername")}!")
@@ -64,24 +76,24 @@ class TransportServer:
                 await writer.wait_closed()
                 return
 
-            writer.write(self.mlkem_public_key.public_bytes_raw())
-            writer.write(self.mldsa_private_key.sign(self.mlkem_public_key.public_bytes_raw(), b"SERVER MLKEM768PublicKey"))
+            writer.write(mlkem_public_key.public_bytes_raw())
+            writer.write(mldsa_private_key.sign(mlkem_public_key.public_bytes_raw(), handshake_ctx + b"SERVER MLKEM768PublicKey"))
             await writer.drain()
 
             mlkem_secret, mlkem_ciphertext = client_mlkem_public_key.encapsulate()
             salt = os.urandom(16)
 
-            payload = mlkem_ciphertext + self.x25519_public_key.public_bytes_raw() + salt
+            payload = mlkem_ciphertext + x25519_public_key.public_bytes_raw() + salt
 
             writer.write(payload)
-            writer.write(self.mldsa_private_key.sign(payload, b"SERVER HANDSHAKE VALUES"))
+            writer.write(mldsa_private_key.sign(payload, handshake_ctx + b"SERVER HANDSHAKE VALUES"))
             await writer.drain()
 
             payload = await reader.readexactly(1088 + 32 + 16 + 3309)
             try:
-                client_mldsa_public_key.verify(payload[1088 + 32 + 16:], payload[:1088 + 32 + 16], b"CLIENT HANDSHAKE VALUES")
-                client_mlkem_secret = self.mlkem_private_key.decapsulate(payload[:1088])
-                x25519_shared_secret = self.x25519_private_key.exchange(crypto_helpers.x25519.X25519PublicKey.from_public_bytes(payload[1088:1088 + 32]))
+                client_mldsa_public_key.verify(payload[1088 + 32 + 16:], payload[:1088 + 32 + 16], handshake_ctx + b"CLIENT HANDSHAKE VALUES")
+                client_mlkem_secret = mlkem_private_key.decapsulate(payload[:1088])
+                x25519_shared_secret = x25519_private_key.exchange(crypto_helpers.x25519.X25519PublicKey.from_public_bytes(payload[1088:1088 + 32]))
                 client_salt = payload[1088 + 32:1088 + 32 + 16]
             except crypto_helpers.crypto_exceptions.InvalidSignature:
                 print(f"CRITICAL: Signature verification failed while receiving Server's Handshake Values, Dropping Connection!")
@@ -89,12 +101,12 @@ class TransportServer:
                 await writer.wait_closed()
                 return
 
-            rec_aes_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_256(), 32, client_salt, b"CLIENT KEY")
-            sen_aes_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_256(), 32, salt, b"SERVER KEY")
-            rec_hmac_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 32, client_salt + salt, b"CLIENT HMAC KEY")
-            sen_hmac_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 32, salt + client_salt, b"SERVER HMAC KEY")
-            rec_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, client_salt + salt, b"CLIENT AAD COUNTER")
-            sen_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, salt + client_salt, b"SERVER AAD COUNTER")
+            rec_aes_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_256(), 32, client_salt, handshake_ctx + b"CLIENT KEY")
+            sen_aes_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_256(), 32, salt, handshake_ctx + b"SERVER KEY")
+            rec_hmac_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 32, client_salt + salt, handshake_ctx + b"CLIENT HMAC KEY")
+            sen_hmac_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 32, salt + client_salt, handshake_ctx + b"SERVER HMAC KEY")
+            rec_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, client_salt + salt, handshake_ctx + b"CLIENT AAD COUNTER")
+            sen_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, salt + client_salt, handshake_ctx + b"SERVER AAD COUNTER")
 
             self.connections[client_identity_token] = TransportSession()
             connection_ctx = self.connections[client_identity_token]

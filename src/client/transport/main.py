@@ -18,6 +18,7 @@ class TransportClient:
         mlkem_private_key, mlkem_public_key, x25519_private_key, x25519_public_key, mldsa_private_key, mldsa_public_key, identity_token = crypto_helpers.fetch_self_keys(keys_dir + "self/")
 
         # Check if the client has the server's MLDSA public key.
+        handshake_ctx = await self.ctx.reader.readexactly(32)
         try:
             with open(keys_dir + "server/mldsa_public.key", "rb") as mldsa_pub:
                 server_mldsa_public_key = crypto_helpers.mldsa.MLDSA65PublicKey.from_public_bytes(mldsa_pub.read(1952))
@@ -43,7 +44,7 @@ class TransportClient:
 
             payload = await self.ctx.reader.readexactly(64 + 3309)
             try:
-                server_mldsa_public_key.verify(payload[64:], payload[:64], b"SERVER ASSIGNED IDENTITY TOKEN")
+                server_mldsa_public_key.verify(payload[64:], payload[:64], handshake_ctx + b"SERVER ASSIGNED IDENTITY TOKEN")
                 with open(keys_dir + "self/identity_token.key", "wb") as file:
                     file.write(payload[:64])
             except crypto_helpers.crypto_exceptions.InvalidSignature:
@@ -52,12 +53,12 @@ class TransportClient:
                 await self.ctx.writer.wait_closed()
                 sys.exit(1)
 
-        self.ctx.writer.write(mlkem_public_key.public_bytes_raw() + mldsa_private_key.sign(mlkem_public_key.public_bytes_raw(), b"CLIENT MLKEM768PublicKey"))
+        self.ctx.writer.write(mlkem_public_key.public_bytes_raw() + mldsa_private_key.sign(mlkem_public_key.public_bytes_raw(), handshake_ctx + b"CLIENT MLKEM768PublicKey"))
         await self.ctx.writer.drain()
 
         payload = await self.ctx.reader.readexactly(1184 + 3309)
         try:
-            server_mldsa_public_key.verify(payload[1184:], payload[:1184], b"SERVER MLKEM768PublicKey")
+            server_mldsa_public_key.verify(payload[1184:], payload[:1184], handshake_ctx + b"SERVER MLKEM768PublicKey")
             server_mlkem_public_key = crypto_helpers.mlkem.MLKEM768PublicKey.from_public_bytes(payload[:1184])
         except crypto_helpers.crypto_exceptions.InvalidSignature:
             print(f"CRITICAL: Signature verification failed while receiving Server's MLKEM Public Key, Dropping Connection!")
@@ -67,7 +68,7 @@ class TransportClient:
 
         payload = await self.ctx.reader.readexactly(1088 + 32 + 16 + 3309)
         try:
-            server_mldsa_public_key.verify(payload[1088 + 32 + 16:], payload[:1088 + 32 + 16], b"SERVER HANDSHAKE VALUES")
+            server_mldsa_public_key.verify(payload[1088 + 32 + 16:], payload[:1088 + 32 + 16], handshake_ctx + b"SERVER HANDSHAKE VALUES")
             server_mlkem_secret = mlkem_private_key.decapsulate(payload[:1088])
             x25519_shared_secret =  x25519_private_key.exchange(crypto_helpers.x25519.X25519PublicKey.from_public_bytes(payload[1088:1088 + 32]))
             server_salt = payload[1088 + 32:1088 + 32 + 16]
@@ -82,15 +83,15 @@ class TransportClient:
 
         payload = mlkem_ciphertext + x25519_public_key.public_bytes_raw() + salt
 
-        self.ctx.writer.write(payload + mldsa_private_key.sign(payload, b"CLIENT HANDSHAKE VALUES"))
+        self.ctx.writer.write(payload + mldsa_private_key.sign(payload, handshake_ctx + b"CLIENT HANDSHAKE VALUES"))
         await self.ctx.writer.drain()
 
-        rec_aes_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_256(), 32, server_salt, b"SERVER KEY")
-        sen_aes_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_256(), 32, salt, b"CLIENT KEY")
-        rec_hmac_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 32, server_salt + salt, b"SERVER HMAC KEY")
-        sen_hmac_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 32, salt + server_salt, b"CLIENT HMAC KEY")
-        rec_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, server_salt + salt, b"SERVER AAD COUNTER")
-        sen_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, salt + server_salt, b"CLIENT AAD COUNTER")
+        rec_aes_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_256(), 32, server_salt, handshake_ctx + b"SERVER KEY")
+        sen_aes_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_256(), 32, salt, handshake_ctx + b"CLIENT KEY")
+        rec_hmac_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 32, server_salt + salt, handshake_ctx + b"SERVER HMAC KEY")
+        sen_hmac_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 32, salt + server_salt, handshake_ctx + b"CLIENT HMAC KEY")
+        rec_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, server_salt + salt, handshake_ctx + b"SERVER AAD COUNTER")
+        sen_counter_hkdf_ctx = HKDF(crypto_helpers.hashes.SHA3_512(), 64, salt + server_salt, handshake_ctx + b"CLIENT AAD COUNTER")
 
         self.ctx.sending_aes_key = sen_aes_hkdf_ctx.derive(mlkem_secret + x25519_shared_secret)
         self.ctx.receiving_aes_key = rec_aes_hkdf_ctx.derive(server_mlkem_secret + x25519_shared_secret)
