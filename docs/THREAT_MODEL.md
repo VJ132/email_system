@@ -26,13 +26,15 @@ The SQLite database contains plaintext account identifiers and message content, 
 
 The intended transport threat model considers an attacker who can observe, delay, inject, replay, reorder, modify, truncate, or drop TCP traffic. Signatures, KEM, X25519, HKDF, HMAC, and AEAD are used to authenticate handshake payloads and protect record data, subject to the protocol and implementation limitations below.
 
+Replay of a recorded handshake is addressed by a server-chosen 32-byte value (`handshake_ctx`) that is included in every handshake signature and key derivation. In testing, replaying captured client handshake bytes against a live server was rejected, and the existing session was not affected. This is an observed behavior of the current code, not a formal proof.
+
 The implementation does not attempt to guarantee availability against an attacker who can block traffic, hold connections open, exhaust CPU/memory, or consume storage.
 
 ## 4. Implemented protection mechanisms
 
 ### Signed device and server identities
 
-Persistent ML-DSA-65 keys sign the exchanged ML-KEM public keys and handshake-value payloads. Different context strings are used for different handshake message types. The client stores the server public key after first contact and reuses it as a TOFU pin.
+Persistent ML-DSA-65 keys sign the exchanged ML-KEM public keys and handshake-value payloads. Different context strings are used for different handshake message types, and each is prefixed with the per-connection `handshake_ctx` sent by the server. The client stores the server public key after first contact and reuses it as a TOFU pin.
 
 The client registers its device public key with the server and receives a server-signed 64-byte identity token. Later connections present that token so the server can retrieve the registered public key.
 
@@ -56,15 +58,15 @@ The database stores Argon2id password hashes with per-account random salts and t
 
 When the client has no stored server public key, it accepts the key sent over the connection and saves it. There is no independent certificate authority, trusted fingerprint, or out-of-band verification in the bootstrap exchange. An active attacker present during first contact may substitute the key. TOFU helps detect a changed key on later connections; it does not authenticate the initial key independently.
 
-### Handshake messages are not transcript-bound
+### No explicit key confirmation or full transcript binding
 
-The implementation signs individual public keys and handshake-value payloads with ML-DSA context strings. It does not send a transcript-bound Finished message or perform explicit key confirmation. The full ordered handshake transcript is not bound into a final confirmation value. Protocol version negotiation and downgrade handling are not specified.
+The implementation signs individual public keys and handshake-value payloads with ML-DSA context strings that include the per-connection `handshake_ctx`, and mixes `handshake_ctx` into every HKDF derivation. This ties the messages to one connection. It does not send a transcript-bound Finished message or perform explicit key confirmation, and the full ordered transcript is not bound into a final confirmation value. Protocol version negotiation and downgrade handling are not specified.
 
-### Server KEM and X25519 keys are reused across handshakes
+### Server KEM and X25519 keys are generated per handshake
 
-The client generates fresh ML-KEM-768 and X25519 keypairs for each connection. The server generates its corresponding keypairs once in `TransportServer.__init__` and reuses them until the process exits.
+The client and the server each generate fresh ML-KEM-768 and X25519 keypairs for every connection. On the server, `fetch_self_keys()` runs at the start of each `establish_symmetric_keys()` call and the keys are not stored on `TransportServer`, so they are not reused.
 
-This defeats the intended per-handshake server ephemeral-key lifecycle. In particular, compromise of the reused server X25519 private key and ML-KEM private key can expose the server's shared-secret contribution for recorded client-to-server handshakes from that process lifetime. The security consequences differ by traffic direction because the opposite KEM secret is encapsulated to the client's per-connection KEM public key. The current protocol should not claim forward secrecy without correcting and reviewing the key lifecycle.
+This matches the intended per-handshake lifecycle. The project still makes no forward-secrecy claim: the ML-DSA identities are long-lived, there is no key-confirmation step, and the complete composition has not been reviewed. Because the server now generates keys before it has received any data from the client, each incoming connection costs the server key generation work.
 
 ### Random AES-GCM nonces
 
@@ -76,11 +78,11 @@ Directional counters are 64 bytes, incremented as big-endian integers, and authe
 
 ### Frame-size and availability controls
 
-The 24-bit header limits its declared encrypted body length. The configured maximum plaintext frame payload is 16,777,199 bytes. The record `write_frame()` does not enforce that maximum or fragment large payloads. Handshake and record reads have no explicit deadlines. The application does not impose comprehensive per-account, per-connection, or aggregate storage limits.
+The 24-bit header limits its declared encrypted body length. The configured maximum plaintext frame payload is 16,777,199 bytes. The record `write_frame()` does not enforce that maximum or fragment large payloads; the client's body sender and the server's header-listing code split data to that size themselves. Handshake and record reads have no explicit deadlines. The server also writes a client's registration record to disk before the client has proved possession of the matching private key. The application does not impose comprehensive per-account, per-connection, or aggregate storage limits.
 
 ### Key-file handling
 
-Persistent ML-DSA private seeds, device tokens, and the server key pin are stored as ordinary local files. The code does not explicitly set restrictive file permissions, provide an atomic rotation process, encrypt key files at rest, or securely erase old keys. `read_bytes()` catches all exceptions and returns `None`; an I/O or permission failure can be treated as if a key file were missing and trigger key generation.
+Persistent ML-DSA private seeds, device tokens, and the server key pin are stored as ordinary local files. The code does not explicitly set restrictive file permissions, provide an atomic rotation process, encrypt key files at rest, or securely erase old keys. `read_bytes()` catches all exceptions and returns `None`; an I/O or permission failure can be treated as if a key file were missing and trigger key generation. The server runs this helper for every incoming connection, so a transient read error on its signing seed can replace that seed on any connection.
 
 Private key files and identity tokens are local secrets. They are ignored by the repository's `.gitignore`, but project archives must also exclude them. If a real private key or token has been distributed, treat it as exposed and rotate/re-register it.
 
@@ -100,20 +102,28 @@ A registered ML-DSA device identity is not linked to an application account. Any
 
 ### Session properties
 
-Application session IDs are 32 bytes and are stored in an in-memory dictionary with a nominal 24-hour monotonic-clock expiry. The server checks sessions on send, list, and read requests. Sessions are lost on restart, are not bound to a transport token or TCP connection, and are not explicitly removed on disconnect. There is no logout request or session refresh protocol.
+Application session IDs are 32 bytes and are stored in an in-memory dictionary with a nominal 24-hour monotonic-clock expiry. The server checks sessions on send, list, and read requests. Sessions are lost on restart, are not bound to a transport token or TCP connection, and are not explicitly removed on disconnect. There is no logout request or session refresh protocol. A request carrying a session ID the server has never issued raises an unhandled `KeyError` and closes the connection instead of returning `SESSION_EXPIRED`.
 
-### Sender identity is client-controlled
+### Sender identity is checked against the session
 
-The `SEND_EMAIL` metadata frame includes a sender ID supplied by the client. The server writes that value to the email metadata without checking it against the mailbox associated with the validated session. A client can therefore spoof the displayed sender identity.
+The `SEND_EMAIL` metadata frame includes a sender ID supplied by the client. The server derives the mailbox ID from that value and compares it with the mailbox ID of the validated session. On a mismatch it replies `INVALID_FROM_ID` and does not create the email. The sender ID therefore cannot claim a different account than the one the session belongs to.
 
-### Send/read state-machine errors
+### Send/read state-machine behavior
 
-- If the recipient does not exist, the server sends `NON_EXISTENT_PEER` and returns to its request loop. The client still proceeds to transmit body data, creating a protocol-state mismatch.
-- For an invalid read sequence, the server sends `STREAMING_EMAIL_BODY` before looking up the message. It then sends `INVALID_SEQUENCE_NUMBER` without a stream terminator. The client expects the error before the streaming status and may wait indefinitely for the terminator.
+The following behaviors were verified against the current code:
+
+- An unknown recipient returns `NON_EXISTENT_PEER`; both sides return to their request loops and the connection stays usable.
+- An invalid or missing sequence number returns `INVALID_SEQUENCE_NUMBER` immediately after `SESSION_VALIDATED`, with no stream to terminate.
+- The client splits message bodies by encoded byte length.
+
+Remaining issues:
+
 - The client prints `sent!` after writing the body-stream terminator; it does not receive a server-side finalization acknowledgement.
-- The body chunking loop uses `len(lines)` rather than `len(body)`, and the record layer does not enforce the maximum frame payload.
+- `READ_EMAIL` can address an email whose body is not finalized. The server sends `STREAMING_EMAIL_BODY` and the header, then fails and closes the connection.
+- If a client disconnects during an upload, the incomplete email row and its allocated sequence number are not cleaned up.
+- Invalid input that reaches the database layer (an empty recipient, an empty email ID or password at registration) raises an unhandled `ValidationError` and closes the connection.
 
-These issues affect correctness and can cause connection desynchronization. They should be fixed before the application is used with untrusted clients.
+These issues affect correctness and availability. They should be fixed before the application is used with untrusted clients.
 
 ### Password handling and authentication controls
 
@@ -123,14 +133,14 @@ The inspected source does not print the raw application request frame or passwor
 
 ### Blocking work and resource exhaustion
 
-Argon2id derivation and SQLite operations are synchronous but are called directly from async application handlers. Password hashing can block the event loop. The application has limited malformed-request handling and no comprehensive request-size, connection-count, timeout, or storage quotas.
+Argon2id derivation runs in a worker thread through `asyncio.to_thread`, and SQLite access goes through `aiosqlite` on a background thread with one lock-guarded connection, so neither blocks the event loop directly. The application still has limited malformed-request handling and no comprehensive request-size, connection-count, timeout, or storage quotas.
 
 ## 7. Deployment boundaries
 
-- The server binds to `localhost` on IPv6 port `6969`; the current code is intended for local testing rather than a configured public deployment.
-- The client also connects to `localhost:6969`; endpoint configuration and remote certificate/fingerprint provisioning are not implemented.
+- The server binds to all IPv6 interfaces (`::`) on port `6969`. There is no access control beyond the handshake, so the listener is reachable from any network the host exposes it on.
+- The client connects to a hard-coded IPv6 address on port `6969`; endpoint configuration and remote certificate/fingerprint provisioning are not implemented.
 - The database uses SQLite WAL and should reside on a local filesystem that supports the required shared-memory behavior. It is not designed for concurrent use from a network filesystem.
-- The database parent directory must exist before startup.
+- The database storage directory and the `keys/` subdirectories must exist before startup (see the README).
 - The current application is single-server and does not interoperate with SMTP or external mail infrastructure.
 
 ## 8. Out of scope
@@ -148,11 +158,11 @@ The current source does not provide:
 
 ## 9. Minimum hardening priorities
 
-1. Generate server ML-KEM and X25519 keypairs per handshake and review the complete key lifecycle.
-2. Implement a transcript-bound handshake confirmation, protocol versioning, and independently verified server identity provisioning.
-3. Fix the send/read state machines and derive sender identity from the authenticated session.
+1. Implement a transcript-bound handshake confirmation, protocol versioning, and independently verified server identity provisioning; review the complete key lifecycle.
+2. Add request-level error handling so invalid input and unknown sessions return error responses instead of closing the connection.
+3. Finish the send/read hardening: acknowledge finalization, refuse to stream unfinalized emails, and clean up interrupted uploads.
 4. Add frame-size enforcement, stream/read deadlines, counter-use limits, and a documented AES-GCM nonce-use policy.
-5. Harden key-file permissions and rotation; exclude all key directories from distributable archives.
-6. Move blocking Argon2id/SQLite operations off the event loop and add rate limits and request quotas.
+5. Harden key-file permissions and rotation; distinguish a missing key file from a read error; exclude all key directories from distributable archives.
+6. Add rate limits and request quotas, and require proof of key possession before persisting a client registration.
 7. Decide whether messages require at-rest encryption or recipient-only end-to-end encryption.
 8. Add automated tests and obtain independent cryptographic and implementation review before handling sensitive data.

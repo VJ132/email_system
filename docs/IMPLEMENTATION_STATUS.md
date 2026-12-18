@@ -1,6 +1,6 @@
 # Implementation Status
 
-This document describes behavior visible in the source archive reviewed on 11 December 2026. It distinguishes implemented code paths from known limitations. It is not a formal security assessment or a claim that every listed workflow has passed integration testing.
+This document describes behavior visible in the source at commit `0d3e802` (18 December 2026). It distinguishes implemented code paths from known limitations. It is not a formal security assessment or a claim that every listed workflow has passed integration testing.
 
 ## 1. Implemented functionality
 
@@ -10,11 +10,12 @@ This document describes behavior visible in the source archive reviewed on 11 De
 |---|---|
 | Persistent identity | Each endpoint loads an ML-DSA-65 private seed or generates a replacement when the helper cannot read the expected file. |
 | Server identity pin | Client loads or bootstraps the server ML-DSA public key using TOFU. |
-| Device identity registration | Client registers an ML-DSA public key once, receives a server-signed 64-byte identity token, and presents that token on later connections. |
+| Device identity registration | Client registers an ML-DSA public key once, receives a server-signed 64-byte identity token (`SHA3-512` of the public key), and presents that token on later connections. |
+| Handshake binding | The server sends a fresh 32-byte `handshake_ctx` first. It is prefixed to every handshake signature context and every HKDF `info` string. |
 | Client ephemeral KEM | Fresh ML-KEM-768 keypair for each client connection. |
 | Client ephemeral DH | Fresh X25519 keypair for each client connection. |
-| Server KEM and DH | ML-KEM-768 and X25519 keypairs are generated once in `TransportServer.__init__` and reused until the process exits. |
-| Signed handshake messages | ML-DSA-65 signatures cover the exchanged ML-KEM public keys and handshake-value payloads with distinct context strings. |
+| Server KEM and DH | Fresh ML-KEM-768 and X25519 keypairs are generated at the start of every handshake and are not stored on `TransportServer`. |
+| Signed handshake messages | ML-DSA-65 signatures cover the exchanged ML-KEM public keys and handshake-value payloads with distinct context strings that include `handshake_ctx`. |
 | Hybrid secret material | Two directional ML-KEM shared secrets and one X25519 shared secret feed the directional key schedule. |
 | Directional keys | HKDF derives separate AES-GCM keys, HMAC keys, and 64-byte counters for each direction. |
 | Payload protection | AES-256-GCM protects encrypted record bodies and authenticates the directional counter as AAD. |
@@ -31,78 +32,81 @@ This document describes behavior visible in the source archive reviewed on 11 De
 | Application sessions | Successful login/registration creates a 32-byte session ID with a nominal 24-hour expiry. |
 | Session validation | `SEND_EMAIL`, `FETCH_HEADERS`, and `READ_EMAIL` validate the session and reject missing/expired IDs. |
 | Message submission | Server resolves the recipient mailbox, inserts metadata, stores incoming body frames individually, and finalizes the message after the stream terminator. |
+| Sender check | `SEND_EMAIL` metadata carries a sender ID. The server compares its mailbox ID with the session's mailbox and replies `INVALID_FROM_ID` on a mismatch. |
 | Header listing | Server returns up to 50 completed message metadata records, newest sequence first. The client parser supports records split across transport frames. |
 | Message retrieval | Server sends message display metadata and stored body frames for a requested mailbox sequence, then terminates the stream on the successful path. |
 | Client CLI | `register`, `login`, `send`, `list`, `read [n]`, and `quit`. |
 
 ### Database layer
 
-`EmailDatabase` implements account and mailbox creation, Argon2id authentication, per-mailbox sequence allocation, message metadata, one-row-per-frame body storage, completion state, metadata listing, and incremental frame reads. The application calls these functions for the current registration, login, send, list, and read flows. `mark_email_sent()` exists but is not called by the application.
+`EmailDatabase` is an asyncio wrapper over `aiosqlite`. It implements account and mailbox creation, Argon2id authentication (run in a worker thread), per-mailbox sequence allocation, message metadata, one-row-per-frame body storage, completion state, metadata listing, and incremental frame reads. The application awaits these functions for the current registration, login, send, list, and read flows. `mark_email_sent()` exists but is not called by the application.
 
 See [DATABASE_API.md](DATABASE_API.md) for schema and method details.
 
 ## 2. Current runtime behavior
 
-The server binds to IPv6 `localhost:6969`. The client connects to the same host and port. The listener address and port are hard-coded.
+The server binds to all IPv6 interfaces (`::`) on port 6969. The client connects to a hard-coded IPv6 address on the same port. Both are fixed in the source.
 
-The application database path is `src/server/database/storage/email_system.db`. The parent `storage` directory must exist before the server starts; the database helper does not create it.
+The application database path is `src/server/database/storage/email_system.db`. The parent `storage` directory must exist; the database helper does not create it, and a missing directory surfaces as a database error on the first request. The server's and client's `keys/` subdirectories must also exist before the first run.
 
-The project does not currently include an automated test suite, dependency lockfile, or packaging metadata. The cryptography package installed at runtime must expose the ML-KEM, ML-DSA, X25519, AES-GCM, HKDF, and Argon2id APIs imported by the source.
+The source needs Python 3.12 or newer: it uses f-strings that reuse the enclosing quote character (Python 3.12) and `int.to_bytes()` with its default byte order (Python 3.11). The project does not currently include an automated test suite, dependency lockfile, or packaging metadata. The `cryptography` package installed at runtime must expose the ML-KEM, ML-DSA, X25519, AES-GCM, HKDF, and Argon2id APIs imported by the source, and `aiosqlite` must be installed.
 
 ## 3. Known transport and handshake limitations
 
-### Server key reuse
+### Handshake replay and server key lifetime
 
-The client generates fresh ML-KEM and X25519 keypairs for each connection. The server generates both keypairs once in `TransportServer.__init__` and reuses them for every client handshake until the process exits. This does not provide the intended per-handshake server ephemeral-key lifecycle. The server keys should be generated within the connection handshake and discarded afterwards.
+Both earlier limitations are addressed. The server's handshake signatures and key derivations include a per-connection `handshake_ctx`, and replaying a recorded client handshake was rejected in testing. The server generates its ML-KEM and X25519 keypairs inside each handshake. Two points remain: the server generates those keys before receiving any client data, and it persists a client's registration record before the client proves possession of the private key.
 
 ### Multiple connections for one device token
 
-The server's `connections` dictionary is keyed by the 64-byte device identity token. A new connection using the same token overwrites the existing dictionary entry. The `finally` block checks the writer before removing an entry, preventing an older connection from deleting a newer entry; however, while both are open, the older handler's token-based calls can resolve to the newer session. Either reject duplicate active connections, key handlers by a unique connection ID, or pass the session object directly.
+The `client/` directory holds the identity of one client, so one device token corresponds to one running client. The server's `connections` dictionary is nevertheless keyed by the 64-byte device identity token, and a second connection that presents the same token (a second instance started from the same client directory) overwrites the existing entry. The older connection then fails. The `finally` block only removes an entry that still belongs to its own writer, but it indexes the dictionary directly and can raise `KeyError` if the newer entry has already been removed. Passing the session object directly to the application handler would remove the token lookup.
 
 ### Other transport limitations
 
 - The first server public key is accepted through TOFU unless manually provisioned and verified out of band.
-- The handshake signs individual payloads but has no transcript-bound Finished message or explicit key-confirmation exchange.
+- The handshake signs individual payloads (bound to `handshake_ctx`) but has no transcript-bound Finished message or explicit key-confirmation exchange.
 - The protocol has no version negotiation or downgrade-handling mechanism.
 - The server does not apply explicit handshake or record read deadlines.
 - AES-GCM nonces are 12-byte random values from `os.urandom()`; no per-key nonce registry or deterministic nonce allocation is implemented.
 - The 64-byte counters have no explicit exhaustion, rollover, or rekey policy.
-- `write_frame()` does not check `MAX_DATA_BYTES_PER_FRAME` or fragment oversized data. The maximum configured plaintext size is 16,777,199 bytes.
+- `write_frame()` does not check `MAX_DATA_BYTES_PER_FRAME` or fragment oversized data. The maximum configured plaintext size is 16,777,199 bytes. The client's body sender and the server's header-listing code split data to that size themselves.
+- A stale identity token cannot be recovered automatically: if the server no longer knows a token, it drops the connection and the client keeps presenting it until the token file is deleted.
 - Key files are stored directly on disk. The helper does not set explicit filesystem permissions, implement atomic rotation, or provide secure erasure.
-- `read_bytes()` catches all exceptions and treats a failed key read as unavailable. A permission or I/O error can therefore be treated like a missing key and trigger key regeneration.
+- `read_bytes()` catches all exceptions and treats a failed key read as unavailable. A permission or I/O error can therefore be treated like a missing key and trigger key regeneration. The server now runs this helper for every incoming connection.
 
 ## 4. Known application limitations and bugs
 
 ### Message submission
 
-- The client checks `len(lines)` in the body chunking loop rather than `len(body)`. Its byte slicing is therefore not a correct body-size chunker.
-- If a recipient does not exist, the server sends `NON_EXISTENT_PEER` and returns to its outer request loop. The client prints the error but still reads and sends a body. The two sides then disagree about the current protocol state.
-- The server trusts the sender ID supplied in the email metadata frame. It does not derive the sender ID from the mailbox associated with the session, so sender spoofing is possible.
 - The server does not send an application-level completion acknowledgement after it finalizes the message. The client prints `sent!` after writing the stream terminator.
-- The CLI permits a subject length up to 65,535 bytes, but the database's maximum subject size is 4,096 bytes.
+- If a client disconnects during an upload, the incomplete email row is not cleaned up (the cleanup block does not handle connection errors), and the sequence number allocated at creation is never used by a completed email.
+- An empty recipient raises an unhandled `ValidationError` on the server and closes the connection. The client does not check for it.
+- Checked and working as intended: the sender check (a spoofed sender is rejected with `INVALID_FROM_ID`), unknown-recipient handling, and subject-length validation. The client and database both accept subjects up to 65,535 bytes.
 
 ### Message retrieval
 
-- The server emits `STREAMING_EMAIL_BODY` before looking up the requested sequence.
-- When parsing/lookup fails, the server sends `INVALID_SEQUENCE_NUMBER` after that streaming status and does not send a stream terminator.
-- The client expects `INVALID_SEQUENCE_NUMBER` immediately after `SESSION_VALIDATED`. It instead reads `STREAMING_EMAIL_BODY`, then waits for the terminator while the server waits for another request. Invalid reads can therefore block and desynchronize the connection.
+- Invalid, out-of-range and nonexistent sequence numbers return `INVALID_SEQUENCE_NUMBER` before any stream starts.
+- `get_email()` does not check `completed`. Reading an in-flight or abandoned email makes the server send `STREAMING_EMAIL_BODY` and the header, then fail with `EmailStateError`, which closes the connection.
+- The client decodes each frame separately, so a multi-byte UTF-8 character split across frames fails, and it prints untrusted text without removing terminal control characters.
+- Only the newest 50 messages can be listed; there is no pagination.
 
 ### Application state and error handling
 
 - Sessions are in memory and disappear on restart. They are checked lazily on send/list/read, but are not bound to a transport identity or TCP connection.
 - There is no explicit server-side logout or disconnect cleanup for application sessions.
 - The device identity and account identity are not linked.
-- Malformed request fields can raise `ValueError` from `split_data()`; not all parsing/database exceptions are mapped to application error responses.
-- The send CLI does not validate every expected response opcode before continuing.
-- Argon2id and SQLite operations run synchronously inside asynchronous request handlers and can block the event loop.
+- Several invalid inputs are not mapped to error responses and close the connection: an empty `LOGIN`/`REGISTER` frame (`IndexError`), an empty email ID or password, and an unknown session ID (`KeyError` in `validate_session_expiry()`).
+- Argon2id derivation runs in a worker thread and database access is awaited through `aiosqlite`, so neither blocks the event loop directly.
+- The application's `EmailDatabase` is never closed, so after the database has been used the server process may stay alive after Ctrl-C.
+- The client does not handle `EOFError` (Ctrl-D) or `KeyboardInterrupt` at the prompt and does not run its normal shutdown path.
 - There is no rate limiting, login lockout, or general application request idempotency mechanism.
 - The client strips leading/trailing whitespace from passwords before encoding them.
 - The `mark_email_sent()` database method is not integrated into the application; there is no external delivery workflow or sender-side sent-mail storage.
 
 ## 5. Database and repository notes
 
-- `EmailDatabase` is synchronous and uses SQLite WAL, foreign-key enforcement, a re-entrant lock, and explicit write transactions.
-- Both `EmailServer` and `TransportServer` currently instantiate `EmailDatabase` on the same file. The transport-owned instance is unused by the current transport code.
+- `EmailDatabase` is asynchronous (`aiosqlite`) and uses SQLite WAL, foreign-key enforcement, a single connection guarded by an `asyncio.Lock`, and explicit `BEGIN IMMEDIATE` write transactions.
+- Both `EmailServer` and `TransportServer` currently instantiate `EmailDatabase` on the same file. The transport-owned instance is only used for a `close()` call after each connection.
 - The database stores decrypted message-body frames as ordinary BLOBs. There is no application-level encryption at rest.
 - `.gitignore` excludes `keys/`, `__pycache__/`, `*.db`, `*.db-wal`, and `*.db-shm`. Private keys and identity tokens should not be included in project archives even when they are ignored by Git.
 - The `src/server/database/storage/` parent directory is not created by `EmailDatabase`; startup instructions create it explicitly.
@@ -112,30 +116,28 @@ The server's `connections` dictionary is keyed by the 64-byte device identity to
 
 ### First: correctness and state-machine fixes
 
-1. Fix body chunking to iterate over the encoded body length and enforce the maximum frame size before calling `write_frame()`.
-2. Make recipient-not-found handling terminate the send operation cleanly on both client and server.
-3. Look up a message before sending `STREAMING_EMAIL_BODY`; return `INVALID_SEQUENCE_NUMBER` as a complete, properly terminated response.
-4. Derive the sender address from the validated session rather than accepting it from the client.
-5. Send an explicit success/failure acknowledgement after body storage is finalized.
+1. Define consistent error responses for malformed requests, unknown sessions, empty fields and database failures instead of closing the connection.
+2. Check that an email is finalized before sending `STREAMING_EMAIL_BODY`.
+3. Clean up incomplete email records when an upload is interrupted, including on connection errors.
+4. Send an explicit success/failure acknowledgement after body storage is finalized.
+5. Close the application database on shutdown.
 6. Add automated tests for every opcode, response order, invalid input, disconnect, and multi-frame stream.
 
 ### Second: transport and identity hardening
 
-1. Generate server ML-KEM and X25519 keypairs per connection.
-2. Replace token-only connection indexing with safe per-connection state, and define behavior for simultaneous connections using one device token.
-3. Add handshake/record timeouts, explicit frame-size checks, counter limits, and a documented nonce-use policy.
-4. Design transcript binding, key confirmation, version negotiation, and server-key provisioning/rotation.
-5. Apply restrictive file permissions and safer key-file creation/rotation behavior.
+1. Pass the session object directly to the application handler instead of indexing by token.
+2. Add handshake/record timeouts, explicit frame-size checks, counter limits, and a documented nonce-use policy.
+3. Design key confirmation, version negotiation, and server-key provisioning/rotation.
+4. Apply restrictive file permissions, distinguish a missing key from a read error, and create key directories automatically.
+5. Require proof of key possession before persisting a client registration, and add limits on registrations.
 
 ### Third: application and operational hardening
 
-1. Move Argon2id and blocking database operations off the asyncio event loop.
-2. Define consistent parsing and error responses for malformed requests and database failures.
-3. Bind sessions to a connection/device or define an explicit multi-device policy; add logout and cleanup.
-4. Add rate limiting, password policy, application-level duplicate-request handling, and pagination.
-5. Decide whether message contents should be encrypted at rest or end-to-end encrypted.
-6. Add migration and backup/restore procedures for the SQLite database.
-7. Update the protocol diagram to include application request and response streams.
+1. Bind sessions to a connection/device or define an explicit multi-device policy; add logout and cleanup.
+2. Add rate limiting, password policy, application-level duplicate-request handling, and pagination.
+3. Decide whether message contents should be encrypted at rest or end-to-end encrypted.
+4. Add migration and backup/restore procedures for the SQLite database.
+5. Update the protocol diagram to show `handshake_ctx` and the application request and response streams.
 
 ## 7. Security status
 

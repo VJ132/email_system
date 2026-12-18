@@ -70,7 +70,7 @@ This is 16,777,199 bytes of plaintext per frame. The 16-byte GCM tag is included
 
 `write_frame()` does not check this configured maximum and does not split a large payload. It encodes the ciphertext-plus-tag length into three bytes. A payload that exceeds the representable range will fail when the header is converted to three bytes. Fragmentation, reassembly, and a transport-level maximum check are not implemented in the shared record API.
 
-The application does its own packing for the mailbox-header stream. The email-body send path also attempts client-side chunking, but its current loop uses the number of input lines rather than the encoded body's byte length. That does not reliably split large bodies; see [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
+The application does its own splitting. The server packs the mailbox-header stream into frames of at most `MAX_DATA_BYTES_PER_FRAME`, and the client's send path splits the encoded body into slices of that size using `range(0, len(body), MAX_DATA_BYTES_PER_FRAME)`. Nothing enforces the limit for other callers; see [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
 
 ## 6. Authenticated stream terminator
 

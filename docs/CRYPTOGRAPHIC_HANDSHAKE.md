@@ -4,6 +4,8 @@
 
 The handshake combines two ML-KEM-768 exchanges with one X25519 exchange. Persistent ML-DSA-65 identity keys sign individual public-key and handshake-value messages. The two KEM shared secrets are assigned to opposite traffic directions; the X25519 shared secret contributes to both directions.
 
+Every handshake begins with a fresh 32-byte value, `handshake_ctx`, chosen by the server. It is prefixed to every ML-DSA signature context and every HKDF `info` string, so signatures and derived keys are tied to one connection and a recorded handshake cannot be replayed (see section 5).
+
 The current implementation establishes six values at each endpoint:
 
 1. Sending AES-256-GCM key (32 bytes).
@@ -28,6 +30,7 @@ This describes the implementation, not a formally reviewed handshake design.
 | ML-DSA-65 signature | 3,309 bytes |
 | ML-DSA private seed loaded by the helper | 32 bytes |
 | Per-peer salt | 16 bytes |
+| Handshake binding value (`handshake_ctx`) | 32 bytes |
 | Client identity token | 64 bytes |
 
 ## 3. Persistent identities and ephemeral key material
@@ -49,17 +52,31 @@ The server keeps:
 
 The server reads a client's public-key file when the client reconnects; the current source does not maintain an in-memory public-key journal.
 
+The server loads its seed at the start of every handshake, so the missing-or-unreadable-seed behavior described above applies to each incoming connection, not only to server start-up.
+
 ### ML-KEM and X25519 key lifetimes
 
 The client calls `fetch_self_keys()` during each connection handshake. That helper generates a fresh client ML-KEM-768 keypair and fresh client X25519 keypair.
 
-The server calls `fetch_self_keys()` once in `TransportServer.__init__`. Consequently, its ML-KEM-768 and X25519 keypairs are generated once per server process and reused by all handshakes until that process exits. The server keys are therefore **not ephemeral per connection**, despite the intended hybrid-handshake structure. This is a significant limitation and should be corrected before making forward-secrecy claims.
+The server also calls `fetch_self_keys()` at the start of every `establish_symmetric_keys()` call, in a worker thread through `asyncio.to_thread`. Each call generates a fresh server ML-KEM-768 keypair and X25519 keypair. They are local variables of that handshake and are not stored on `TransportServer`, so no later connection can reuse them. Python does not guarantee secure erasure of the discarded values.
 
-## 4. Server identity bootstrap and client device registration
+Generating keys per handshake is what the hybrid design intends, but it does not by itself justify a forward-secrecy claim. The ML-DSA identities are long-lived, there is no key-confirmation step, and the composition has not been reviewed.
+
+## 4. Handshake binding value, server identity bootstrap and client device registration
+
+### Handshake binding value
+
+Before reading anything from the client, the server sends 32 bytes:
+
+```text
+handshake_ctx = SHA3-256(monotonic_ns (8 bytes, big-endian) || random_32_bytes)
+```
+
+The client reads these 32 bytes first. Both sides keep `handshake_ctx` for the whole handshake and use it as described in sections 5, 7 and 8. Because the server chooses a new value for each connection, a signature made for one connection does not verify on another.
 
 ### Server public-key bootstrap (TOFU)
 
-The client first tells the server whether it already has a local server public-key pin:
+After receiving `handshake_ctx`, the client tells the server whether it already has a local server public-key pin:
 
 - `0x00`: the client has a stored pin.
 - `0x01`: the client has no stored pin.
@@ -87,8 +104,10 @@ If the client has no token, it sends:
 The server creates a token:
 
 ```text
-identity_token = SHA3-512(client_MLDSA_public_key || random_64_bytes)
+identity_token = SHA3-512(client_MLDSA_public_key)
 ```
+
+The token is deterministic: the same public key always produces the same token. It is an identifier, not a secret. Tokens issued by earlier versions included 64 random bytes in the hash input; they remain valid because the server looks a token up by value.
 
 It sends:
 
@@ -99,12 +118,16 @@ identity_token (64 bytes) || signature (3,309 bytes)
 The signature is made by the server's ML-DSA key with context:
 
 ```text
-SERVER ASSIGNED IDENTITY TOKEN
+handshake_ctx || "SERVER ASSIGNED IDENTITY TOKEN"
 ```
 
-The client verifies this signature using its server public-key pin and stores the token. The server stores the client's public key in a directory named after the token's hexadecimal representation.
+The client verifies this signature using its server public-key pin and stores the token. The server stores the client's public key in a directory named after the token's hexadecimal representation. If that directory already exists, the existing record is left unchanged.
 
 ## 5. Signed handshake message sequence
+
+Every signature context below is the 32-byte `handshake_ctx` followed by the ASCII label shown, written `handshake_ctx || "LABEL"`.
+
+The order on the wire is: `handshake_ctx` (server to client), the server-key pin flag, the identity-token or registration exchange from section 4, and then messages 1 to 4.
 
 ### Message 1 — Client ML-KEM public key
 
@@ -118,7 +141,7 @@ client_MLKEM_public_key (1,184 bytes)
 The client signs the public key with its persistent ML-DSA identity and context:
 
 ```text
-CLIENT MLKEM768PublicKey
+handshake_ctx || "CLIENT MLKEM768PublicKey"
 ```
 
 The server verifies the signature using the public key registered for the device identity token.
@@ -135,7 +158,7 @@ server_MLKEM_public_key (1,184 bytes)
 The signature context is:
 
 ```text
-SERVER MLKEM768PublicKey
+handshake_ctx || "SERVER MLKEM768PublicKey"
 ```
 
 The client verifies it with the pinned server identity key.
@@ -154,7 +177,7 @@ ct_A (1,088 bytes)
 The signature context is:
 
 ```text
-SERVER HANDSHAKE VALUES
+handshake_ctx || "SERVER HANDSHAKE VALUES"
 ```
 
 The client verifies the signature, decapsulates `ct_A` to obtain **A**, and calculates:
@@ -177,7 +200,7 @@ ct_B (1,088 bytes)
 The signature context is:
 
 ```text
-CLIENT HANDSHAKE VALUES
+handshake_ctx || "CLIENT HANDSHAKE VALUES"
 ```
 
 The server verifies the signature, decapsulates `ct_B` to obtain **B**, and calculates:
@@ -196,20 +219,20 @@ Both endpoints derive matching directional material from **A**, **B**, **Z**, `s
 | **B** | Client-to-server KEM shared secret | Client encapsulates to the server ML-KEM public key; server decapsulates `ct_B` |
 | **Z** | Common X25519 shared secret | Both sides calculate the same X25519 result |
 
-The key schedule uses `B || Z` for client-to-server traffic and `A || Z` for server-to-client traffic.
+The key schedule uses `B \|\| Z` for client-to-server traffic and `A \|\| Z` for server-to-client traffic.
 
 ## 7. Client HKDF derivations
 
-All lengths are in bytes. The `info` entries are literal ASCII labels.
+All lengths are in bytes. Each `info` entry is `handshake_ctx` followed by a literal ASCII label.
 
 | Client value | HKDF hash | Output | Salt | Info | Input key material |
 |---|---|---:|---|---|---|
-| Sending AES | SHA3-256 | 32 | `client_salt` | `CLIENT KEY` | `B || Z` |
-| Receiving AES | SHA3-256 | 32 | `server_salt` | `SERVER KEY` | `A || Z` |
-| Sending HMAC | SHA3-512 | 32 | `client_salt || server_salt` | `CLIENT HMAC KEY` | `B || Z` |
-| Receiving HMAC | SHA3-512 | 32 | `server_salt || client_salt` | `SERVER HMAC KEY` | `A || Z` |
-| Sending counter | SHA3-512 | 64 | `client_salt || server_salt` | `CLIENT AAD COUNTER` | Client sending AES key |
-| Receiving counter | SHA3-512 | 64 | `server_salt || client_salt` | `SERVER AAD COUNTER` | Client receiving AES key |
+| Sending AES | SHA3-256 | 32 | `client_salt` | `handshake_ctx \|\| CLIENT KEY` | `B \|\| Z` |
+| Receiving AES | SHA3-256 | 32 | `server_salt` | `handshake_ctx \|\| SERVER KEY` | `A \|\| Z` |
+| Sending HMAC | SHA3-512 | 32 | `client_salt \|\| server_salt` | `handshake_ctx \|\| CLIENT HMAC KEY` | `B \|\| Z` |
+| Receiving HMAC | SHA3-512 | 32 | `server_salt \|\| client_salt` | `handshake_ctx \|\| SERVER HMAC KEY` | `A \|\| Z` |
+| Sending counter | SHA3-512 | 64 | `client_salt \|\| server_salt` | `handshake_ctx \|\| CLIENT AAD COUNTER` | Client sending AES key |
+| Receiving counter | SHA3-512 | 64 | `server_salt \|\| client_salt` | `handshake_ctx \|\| SERVER AAD COUNTER` | Client receiving AES key |
 
 ## 8. Server HKDF derivations
 
@@ -217,12 +240,12 @@ The server uses the reverse sending/receiving roles.
 
 | Server value | HKDF hash | Output | Salt | Info | Input key material |
 |---|---|---:|---|---|---|
-| Sending AES | SHA3-256 | 32 | `server_salt` | `SERVER KEY` | `A || Z` |
-| Receiving AES | SHA3-256 | 32 | `client_salt` | `CLIENT KEY` | `B || Z` |
-| Sending HMAC | SHA3-512 | 32 | `server_salt || client_salt` | `SERVER HMAC KEY` | `A || Z` |
-| Receiving HMAC | SHA3-512 | 32 | `client_salt || server_salt` | `CLIENT HMAC KEY` | `B || Z` |
-| Sending counter | SHA3-512 | 64 | `server_salt || client_salt` | `SERVER AAD COUNTER` | Server sending AES key |
-| Receiving counter | SHA3-512 | 64 | `client_salt || server_salt` | `CLIENT AAD COUNTER` | Server receiving AES key |
+| Sending AES | SHA3-256 | 32 | `server_salt` | `handshake_ctx \|\| SERVER KEY` | `A \|\| Z` |
+| Receiving AES | SHA3-256 | 32 | `client_salt` | `handshake_ctx \|\| CLIENT KEY` | `B \|\| Z` |
+| Sending HMAC | SHA3-512 | 32 | `server_salt \|\| client_salt` | `handshake_ctx \|\| SERVER HMAC KEY` | `A \|\| Z` |
+| Receiving HMAC | SHA3-512 | 32 | `client_salt \|\| server_salt` | `handshake_ctx \|\| CLIENT HMAC KEY` | `B \|\| Z` |
+| Sending counter | SHA3-512 | 64 | `server_salt \|\| client_salt` | `handshake_ctx \|\| SERVER AAD COUNTER` | Server sending AES key |
+| Receiving counter | SHA3-512 | 64 | `client_salt \|\| server_salt` | `handshake_ctx \|\| CLIENT AAD COUNTER` | Server receiving AES key |
 
 The directional correspondence is:
 
@@ -233,8 +256,10 @@ The directional correspondence is:
 
 ## 9. Authentication boundaries and open design work
 
-The current code signs individual public keys and handshake-value payloads with distinct ML-DSA context strings. It does not include a transcript-bound Finished message or an explicit key-confirmation round trip. The full ordered handshake transcript is not incorporated into a final confirmation value. Protocol version negotiation and downgrade handling are also not specified.
+The current code signs individual public keys and handshake-value payloads with distinct ML-DSA context strings, each prefixed with the server-chosen `handshake_ctx`, and mixes `handshake_ctx` into every HKDF derivation. This ties each signature and each set of keys to one connection. In testing, replaying a recorded client handshake against a live server was rejected on both the first-connection and reconnect paths.
 
-The first server-key bootstrap uses TOFU, not an independent trust anchor. The server's ML-KEM and X25519 keys are reused across handshakes within one process. The key-storage helper does not implement a hardened key store, explicit file permissions, key rotation, or secure erasure.
+The handshake still has no transcript-bound Finished message or explicit key-confirmation round trip. The full ordered transcript is not incorporated into a final confirmation value. Protocol version negotiation and downgrade handling are also not specified.
+
+The first server-key bootstrap uses TOFU, not an independent trust anchor. The key-storage helper does not implement a hardened key store, explicit file permissions, key rotation, or secure erasure.
 
 These are limitations of the current protocol implementation. They are not claims about the security of the underlying standardized primitives.

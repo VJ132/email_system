@@ -4,7 +4,7 @@
 
 The repository contains an experimental client/server email-system prototype. It has a custom encrypted transport, an application protocol, and a SQLite storage layer. The client currently supports account registration, login, message submission to another local account, mailbox-header listing, and message-body retrieval.
 
-The server listens on IPv6 `localhost:6969`. The current implementation is a single-server application: it does not use SMTP, communicate with external mail servers, or route messages between separate server instances. It is not end-to-end encrypted because the server decrypts transport frames before storing message-body frames.
+The server listens on all IPv6 interfaces (`::`) on port 6969. The current implementation is a single-server application: it does not use SMTP, communicate with external mail servers, or route messages between separate server instances. It is not end-to-end encrypted because the server decrypts transport frames before storing message-body frames.
 
 ## 2. Layering
 
@@ -25,7 +25,7 @@ TransportClient                                      TransportServer
                                                             |
                                                             v
                                                        EmailDatabase
-                                                         SQLite
+                                                         SQLite (aiosqlite)
                                                          Argon2id
                                                          email_frames
 ```
@@ -47,6 +47,8 @@ Shared code in `src/shared/` contains the request and response opcodes, `Transpo
 - `read [n]` requests the body for a mailbox sequence number.
 - `quit` clears the local session fields and closes the TCP writer.
 
+`send` validates the recipient and subject lengths, then follows the response sequence described in [APPLICATION_LAYER.md](APPLICATION_LAYER.md). It splits the encoded body into frames of at most `MAX_DATA_BYTES_PER_FRAME` bytes.
+
 Passwords are entered through `getpass`, but the current CLI calls `.strip()` before encoding them. That removes leading and trailing whitespace from passwords.
 
 ### Server application
@@ -56,6 +58,7 @@ Passwords are entered through `getpass`, but the current CLI calls `.strip()` be
 - Owns the application request loop and application-session dictionary.
 - Handles `LOGIN`, `REGISTER`, `SEND_EMAIL`, `FETCH_HEADERS`, and `READ_EMAIL`.
 - Maps authenticated session IDs to mailbox IDs.
+- Checks that the sender ID in a send request belongs to the session's mailbox.
 - Stores received message metadata and body frames in `EmailDatabase`.
 - Serializes mailbox metadata for the `list` command.
 - Retrieves a message's stored frames for `read`.
@@ -69,31 +72,33 @@ The server's session expiry is based on `time.monotonic()` and is checked lazily
 - Loads the client's persistent ML-DSA-65 identity key and optional device identity token.
 - Loads or bootstraps the server's ML-DSA-65 public-key pin (TOFU).
 - Registers the client public key on first use, or presents its stored token on later connections.
+- Reads the server's 32-byte `handshake_ctx` first and includes it in every signature and key derivation.
 - Generates a fresh ML-KEM-768 keypair and X25519 keypair when establishing each connection.
 - Verifies signed server handshake messages and derives directional record keys.
 - Provides `write_frame()`, `read_frame()`, and `end_stream()`.
-- Connects to IPv6 `localhost:6969`.
+- Connects to a hard-coded IPv6 address on port 6969.
 
 ### Server transport
 
 `src/server/transport/main.py` defines `TransportServer`:
 
-- Loads the persistent server ML-DSA-65 identity key.
+- Loads the persistent server ML-DSA-65 identity key and generates fresh ML-KEM-768 and X25519 keypairs at the start of each handshake.
+- Sends a fresh 32-byte `handshake_ctx` before anything else; it is included in every signature and key derivation.
 - Sends the server public key when the client has no pin.
-- Registers client public keys or resolves a stored client identity token.
+- Registers client public keys or resolves a stored client identity token. A new token is `SHA3-512(client_MLDSA_public_key)`.
 - Verifies signed client handshake messages and derives record keys.
 - Stores a `TransportSession` in `connections`, indexed by the 64-byte client identity token.
 - Calls the application handler after a successful handshake and removes the connection entry when the handler exits, provided the entry still refers to that writer.
 
-**Important key-lifetime detail:** `TransportServer.__init__` calls `fetch_self_keys()` once. The returned server ML-KEM-768 and X25519 keypairs are reused for all client handshakes handled by that server process. They are not regenerated in each `establish_symmetric_keys()` call.
+**Key lifetime:** `establish_symmetric_keys()` calls `fetch_self_keys()` in a worker thread at the start of every handshake. The server ML-KEM-768 and X25519 keypairs it returns are local to that call and are not reused for later connections.
 
-A second concurrent connection presenting the same identity token overwrites the existing `connections[token]` entry. The cleanup check avoids deleting a newer entry when the older writer exits, but the older application's calls that look up the session by token can use the replacement entry while both connections are active. The current design therefore does not safely support concurrent connections under one device identity.
+One client directory holds one device identity, so one token corresponds to one running client. A second concurrent connection presenting the same token (for example a second instance started from the same client directory) overwrites the existing `connections[token]` entry, and the older connection then fails. The design does not support concurrent connections under one device identity.
 
 ### Database
 
-`src/server/database/helpers/main.py` defines `EmailDatabase`, a synchronous SQLite wrapper:
+`src/server/database/helpers/main.py` defines `EmailDatabase`, an asyncio SQLite wrapper built on `aiosqlite`:
 
-- Account registration and password authentication use Argon2id.
+- Account registration and password authentication use Argon2id, run in a worker thread.
 - Each account receives one mailbox whose ID is `SHA3-256(email_id)`.
 - Each mailbox has a monotonically allocated sequence number.
 - Message metadata is stored in `emails`.
@@ -118,11 +123,12 @@ The application uses the database for registration, login, message submission, l
 | Client ML-DSA-65 keypair | Persistent on client | Client device identity and handshake signatures |
 | Server ML-DSA-65 keypair | Persistent on server | Server identity and identity-token signatures |
 | Pinned server ML-DSA public key | Persistent on client | TOFU server-key continuity |
-| Client identity token | Persistent on client; 64 bytes | Looks up the registered client public key on the server |
+| Client identity token | Persistent on client; 64 bytes (`SHA3-512` of the client public key) | Looks up the registered client public key on the server |
 | Client ML-KEM-768 keypair | Per client connection | Receives the server-to-client KEM contribution |
 | Client X25519 keypair | Per client connection | Classical shared-secret contribution |
-| Server ML-KEM-768 keypair | Per server process | Receives the client-to-server KEM contribution; reused across handshakes |
-| Server X25519 keypair | Per server process | Classical shared-secret contribution; reused across handshakes |
+| Server ML-KEM-768 keypair | Per handshake | Receives the client-to-server KEM contribution |
+| Server X25519 keypair | Per handshake | Classical shared-secret contribution |
+| Handshake binding value | Per handshake; 32 bytes | Chosen by the server and bound into every signature and HKDF derivation |
 | AES/HMAC keys and counters | Per transport connection, per direction | Protect records |
 | Application session | In-memory, nominally 24 hours | Authorizes mailbox operations |
 
@@ -146,11 +152,12 @@ The server does not currently bind a transport identity to an application accoun
 1. The client sends `SEND_EMAIL || session_id`.
 2. The server validates the session and returns `SESSION_VALIDATED` or `SESSION_EXPIRED`.
 3. The client sends a metadata frame containing recipient ID, sender ID, and subject.
-4. The server resolves the recipient mailbox and creates an incomplete email metadata row.
-5. If the recipient exists, the server returns `SEND_EMAIL_BODY` and receives body frames until an authenticated stream terminator arrives.
-6. Each body frame is stored separately. The server marks the email completed after the terminator.
+4. The server compares the sender ID's mailbox with the session's mailbox and returns `FROM_ID_VALIDATED`, or `INVALID_FROM_ID` and stops.
+5. The server resolves the recipient mailbox and creates an incomplete email metadata row. If the recipient does not exist it returns `NON_EXISTENT_PEER` and stops.
+6. Otherwise the server returns `SEND_EMAIL_BODY` and receives body frames until an authenticated stream terminator arrives.
+7. Each body frame is stored separately. The server marks the email completed after the terminator.
 
-The sender ID is currently supplied by the client in the metadata frame. The server does not compare it with the mailbox ID associated with the authenticated session, so sender spoofing is possible. The recipient-not-found branch also has a client/server state-machine mismatch; see [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
+The server sends no confirmation after step 7, and an upload interrupted before the terminator leaves an incomplete record; see [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
 
 ### Header listing
 
@@ -162,18 +169,19 @@ The sender ID is currently supplied by the client in the metadata frame. The ser
 ### Message retrieval
 
 1. The client sends `READ_EMAIL || session_id || sequence_text`.
-2. The server validates the session and emits a streaming status.
-3. For a valid sequence, it sends a display header, then stored body frames in order, followed by a stream terminator.
+2. The server validates the session and returns `SESSION_VALIDATED`.
+3. The server looks up the sequence. If it is invalid or not found, it returns `INVALID_SEQUENCE_NUMBER` and stops.
+4. Otherwise it returns `STREAMING_EMAIL_BODY`, a display header, then stored body frames in order, followed by a stream terminator.
 
-The current invalid-sequence response path does not terminate the stream consistently and can leave the client waiting. The exact response format and limitation are documented in [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
+The lookup does not check whether the email is finalized, so reading an in-flight or abandoned email fails after the streaming status has been sent. See [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
 
 ## 6. Storage and runtime boundaries
 
-The database layer is synchronous. Argon2id derivations and SQLite calls are invoked directly from the asynchronous application handlers; expensive password operations and database work can therefore block the asyncio event loop. The database helper itself uses a thread lock, but that does not move work off the event loop.
+The database layer is asynchronous. The application awaits `EmailDatabase` methods directly. SQLite access goes through `aiosqlite`, which runs the `sqlite3` module on a background thread behind one connection guarded by an `asyncio.Lock`, and Argon2id derivation runs through `asyncio.to_thread`. Neither blocks the event loop directly.
 
-`EmailServer` and `TransportServer` each construct an `EmailDatabase` pointing to the same file. The transport instance is not used by the current transport code; the application owns the database operations.
+`EmailServer` and `TransportServer` each construct an `EmailDatabase` pointing to the same file. The transport instance is only used for a `close()` call after each connection; the application owns the database operations. The application's instance is never closed, which can keep the server process alive after Ctrl-C.
 
-The database path is `src/server/database/storage/email_system.db`. The parent `storage` directory must exist before initialization; the database class does not create missing parent directories.
+The database path is `src/server/database/storage/email_system.db`. The parent `storage` directory must exist before the first request; the database class does not create missing parent directories.
 
 ## 7. Source layout
 
