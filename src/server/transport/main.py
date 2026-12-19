@@ -17,7 +17,6 @@ class TransportServer:
         self.MAX_DATA_BYTES_PER_FRAME = 0xffffff - 16
         self.OFFLOAD_THRESHOLD = 1024 * 1024
         self.STREAM_END = b"\x00" * 3
-        self.db_ctx = EmailDatabase(os.path.dirname(os.path.dirname(__file__)) + "/database/storage/email_system.db")
         self.connections: dict[bytes, TransportSession] = {}
 
     async def establish_symmetric_keys(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bytes | None:
@@ -175,4 +174,3 @@ class TransportServer:
             if session is not None and session.writer is writer:  # don't delete a newer session
                 del self.connections[client_identity_token]
             writer.close()
-            await self.db_ctx.close()

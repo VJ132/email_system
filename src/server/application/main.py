@@ -1,4 +1,4 @@
-from server.database.helpers.main import AuthenticationError, ClientNotFoundError, DuplicateClientError, EmailDatabase, EmailMetadata, EmailNotFoundError, EmailStateError, NewEmail
+from server.database.helpers.main import AuthenticationError, ClientNotFoundError, DuplicateClientError, EmailDatabase, EmailMetadata, EmailNotFoundError, EmailStateError, NewEmail, ValidationError
 from shared.application_responses import ApplicationServerResponses
 from shared.application_requests import ApplicationClientRequests
 from cryptography.hazmat.primitives import hashes
@@ -59,7 +59,7 @@ class EmailServer:
         )
 
     def validate_session_expiry(self, session_id: bytes) -> bool:
-        session = self.active_sessions[session_id]
+        session = self.active_sessions.get(session_id)
 
         if session is None:
             return False
@@ -77,25 +77,25 @@ class EmailServer:
                 continue
 
             if frame[0:1] == ApplicationClientRequests.LOGIN:
-                email_id, password, rest = self.split_data(frame[1:], 2)
                 try:
+                    email_id, password, rest = self.split_data(frame[1:], 2)
                     mailbox_id = await self.db_ctx.authenticate(email_id, password)
                     session_id = self.generate_session_id(mailbox_id, password)
 
                     await self.transport_ctx.write_frame(ApplicationServerResponses.AUTH_SUCCESS + session_id, client_identity_token)
                     self.active_sessions[session_id] = Session(mailbox_id)
-                except AuthenticationError:
+                except (AuthenticationError, IndexError):
                     await self.transport_ctx.write_frame(ApplicationServerResponses.INVALID_CREDS, client_identity_token)
 
             elif frame[0:1] == ApplicationClientRequests.REGISTER:
-                email_id, password, rest = self.split_data(frame[1:], 2)
                 try:
+                    email_id, password, rest = self.split_data(frame[1:], 2)
                     mailbox_id = await self.db_ctx.create_client(email_id, password)
                     session_id = self.generate_session_id(mailbox_id, password)
 
                     await self.transport_ctx.write_frame(ApplicationServerResponses.REGISTRATION_SUCCESS + session_id, client_identity_token)
                     self.active_sessions[session_id] = Session(mailbox_id)
-                except DuplicateClientError:
+                except (DuplicateClientError, ValidationError, IndexError):
                     await self.transport_ctx.write_frame(ApplicationServerResponses.EMAIL_TAKEN, client_identity_token)
 
             elif frame[0:1] == ApplicationClientRequests.SEND_EMAIL:
@@ -122,7 +122,7 @@ class EmailServer:
                             rest[2: 2 + int.from_bytes(rest[0:2])]
                         )
                         await self.transport_ctx.write_frame(ApplicationServerResponses.SEND_EMAIL_BODY, client_identity_token)
-                    except ClientNotFoundError:
+                    except (ClientNotFoundError, ValidationError):
                         await self.transport_ctx.write_frame(ApplicationServerResponses.NON_EXISTENT_PEER, client_identity_token)
                         continue
 
@@ -176,7 +176,11 @@ class EmailServer:
                 try:
                     sequence = int(frame[33:])
                     email_metadata = await self.db_ctx.get_email(self.active_sessions[session_id].mailbox_id, sequence)
-                    await self.transport_ctx.write_frame(ApplicationServerResponses.STREAMING_EMAIL_BODY, client_identity_token)
+                    if email_metadata.completed == 0:
+                        raise EmailNotFoundError()
+                    else:
+                        await self.transport_ctx.write_frame(ApplicationServerResponses.STREAMING_EMAIL_BODY, client_identity_token)
+
                 except (ValueError, EmailNotFoundError):
                     await self.transport_ctx.write_frame(ApplicationServerResponses.INVALID_SEQUENCE_NUMBER, client_identity_token)
                     continue
@@ -191,8 +195,13 @@ class EmailServer:
     async def start_serving(self):
         server_ctx = await asyncio.start_server(self.transport_ctx.handle_request, "::", 6969, family = socket.AF_INET6)
         print(f"LOG: Serving forever.")
-        async with server_ctx:
-            await server_ctx.serve_forever()
+        try:
+            async with server_ctx:
+                await server_ctx.serve_forever()
+        except (KeyboardInterrupt, asyncio.exceptions.CancelledError):
+            print(f"\nLOG: Cleaning up and exiting.")
+            server_ctx.close_clients()
+            await self.db_ctx.close()
 
 if __name__ == "__main__":
     email_server_ctx = EmailServer()
