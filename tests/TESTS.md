@@ -4,7 +4,7 @@ These tests exercise the real `TransportClient` and `TransportServer` classes fr
 
 The tests do not prove the protocol secure. They show that specific attacks and mistakes (listed below) are rejected, and they document the gaps that exist today.
 
-**Tested against:** commit `0d3e802` (`fix: bind handshake to a server nonce to prevent replay`), Python 3.12.3, `cryptography` 50.0.2, `aiosqlite` 0.22.1, Linux.
+**Tested against:** commit `4809b59` (`fix: handle invalid requests and unfinished emails, add wire protocol tests`), Python 3.12.3, `cryptography` 50.0.2, `aiosqlite` 0.22.1, Linux.
 
 ## Running
 
@@ -17,6 +17,8 @@ python tests/main.py
 Requirements are the same as the project's (`cryptography`, `aiosqlite`, Python 3.12+). The full run takes about 17 seconds. The exit code is 1 if any test fails, otherwise 0.
 
 Nothing outside a temporary directory is touched. Each test gets its own server keys, client keys and listening socket, and deletes them afterwards. The real `keys/` and database directories are not used. The tests point the transports at the temporary directories by replacing the module-level `keys_dir` in `server.transport.main` and `client.transport.main`.
+
+The tests listen on `::1`, so the machine needs an IPv6 loopback address.
 ## Files
 
 | File              | Purpose                                                                                                                       |

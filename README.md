@@ -19,7 +19,7 @@ The server accepts clients over an IPv6 TCP listener bound to all interfaces (`:
 
 This is not an SMTP implementation. It does not communicate with external mail servers, route mail between servers, or provide standards-based email interoperability. It is also **not end-to-end encrypted**: the server decrypts incoming transport records and stores the resulting message-body bytes in SQLite.
 
-Some current application paths have known issues. In particular, invalid input (such as an empty recipient or an unknown session ID) closes the connection instead of returning an error, reading an unfinalized email fails after the response has started, and an interrupted upload leaves an incomplete record. See [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) and [APPLICATION_LAYER.md](docs/APPLICATION_LAYER.md).
+Some current application paths have known issues. In particular, a malformed `SEND_EMAIL` metadata frame or a database error closes the connection instead of returning an error, an interrupted upload leaves an incomplete record, and the server's Ctrl-C shutdown does not complete on Python 3.12. See [IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) and [APPLICATION_LAYER.md](docs/APPLICATION_LAYER.md).
 
 ## Architecture
 
@@ -135,6 +135,16 @@ python -m client.application.main
 ```
 
 The server listens on all IPv6 interfaces on port `6969`, and the client connects to a hard-coded IPv6 address on the same port. Edit the address in `connect()` in `src/client/transport/main.py` to point the client at your server.
+
+## Tests
+
+The wire protocol (handshake and record layer) has a test suite in `tests/`. Run it from the repository root:
+
+```bash
+python tests/main.py
+```
+
+See [tests/TESTS.md](tests/TESTS.md) for what each test checks and the latest results.
 
 ## Documentation
 

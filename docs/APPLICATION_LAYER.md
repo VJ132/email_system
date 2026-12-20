@@ -56,7 +56,7 @@ Request and response opcodes are separate namespaces, so the same numeric value 
 - The initial request opcode is one byte.
 - Each `write_frame()` call carries one application payload inside one encrypted transport record. A transport stream terminator is sent only when the application explicitly calls `end_stream()`.
 
-`EmailServer.split_data(frame, split_count)` reads `split_count` one-byte-length-prefixed fields and returns those fields followed by the remaining bytes. It raises `IndexError` when a length byte is missing (for example an empty frame). It does not detect a field that is shorter than its declared length: the slice is silently truncated.
+`EmailServer.split_data(frame, split_count)` reads `split_count` one-byte-length-prefixed fields and returns those fields followed by the remaining bytes. It raises `IndexError` when a length byte is missing (for example an empty frame). The server handles that error for `LOGIN` and `REGISTER` but not for the `SEND_EMAIL` metadata frame. It does not detect a field that is shorter than its declared length: the slice is silently truncated.
 
 ## 4. Registration and login
 
@@ -72,7 +72,7 @@ OPCODE (1)
 || PASSWORD (variable)
 ```
 
-The client limits both fields to 255 bytes because each length prefix is one byte. The database API enforces the same 1 to 255 byte limits. The client does not reject empty fields; an empty email ID or password reaches the database, which raises `ValidationError`, and the server does not catch it (see section 10).
+The client limits both fields to 255 bytes because each length prefix is one byte. The database API enforces the same 1 to 255 byte limits. The client does not reject empty fields. The server answers an empty `LOGIN` frame or empty credentials with `INVALID_CREDS`, and an empty `REGISTER` frame or an empty email ID or password with `EMAIL_TAKEN`; the connection stays open.
 
 ### Registration flow
 
@@ -107,7 +107,7 @@ The result is 32 bytes. The session is stored as:
 active_sessions[session_id] = Session(mailbox_id)
 ```
 
-`Session.expiry` is initialized to `time.monotonic() + 86400` (24 hours). `validate_session_expiry()` is called for `SEND_EMAIL`, `FETCH_HEADERS`, and `READ_EMAIL`. It removes an expired entry from the dictionary and rejects it. It looks the ID up with `self.active_sessions[session_id]`, so an ID the server has never issued raises `KeyError` rather than returning `SESSION_EXPIRED`.
+`Session.expiry` is initialized to `time.monotonic() + 86400` (24 hours). `validate_session_expiry()` is called for `SEND_EMAIL`, `FETCH_HEADERS`, and `READ_EMAIL`. It removes an expired entry from the dictionary and rejects it. It looks the ID up with `self.active_sessions.get(session_id)`, so an ID the server has never issued is rejected the same way as an expired one and the server replies `SESSION_EXPIRED`.
 
 Current session limitations:
 
@@ -147,7 +147,7 @@ The CLI checks the recipient ID length against 255 bytes and the subject length 
 The server then runs three checks in order:
 
 1. It derives the mailbox ID from the sender ID and compares it with the mailbox ID of the validated session. On a mismatch it sends `INVALID_FROM_ID` and returns to its request loop. On a match it sends `FROM_ID_VALIDATED`.
-2. It resolves the recipient mailbox and creates an incomplete email row in that mailbox. If the recipient does not exist, it sends `NON_EXISTENT_PEER` and returns to its request loop.
+2. It resolves the recipient mailbox and creates an incomplete email row in that mailbox. If the recipient does not exist, or the recipient ID is empty, it sends `NON_EXISTENT_PEER` and returns to its request loop.
 3. Otherwise it sends `SEND_EMAIL_BODY`. The sender ID and subject are stored as metadata.
 
 The client reads the reply to its metadata frame twice: first for `INVALID_FROM_ID` (or `FROM_ID_VALIDATED`), then for `NON_EXISTENT_PEER` (or `SEND_EMAIL_BODY`). It stops the send if either error is returned and does not transmit a body.
@@ -165,8 +165,8 @@ The client splits the encoded body into slices of at most `MAX_DATA_BYTES_PER_FR
 ### Known send-path issues
 
 1. **No upload acknowledgement:** after the client sends the terminator, it does not wait for an application response confirming that the server finalized the message.
-2. **Interrupted uploads:** the sequence number is allocated when the email row is created, before the body arrives. If the client disconnects mid-upload, the connection error is not handled by the cleanup block, which only handles `EmailNotFoundError` and `EmailStateError`. The incomplete row stays in the database and its sequence number is never used by a completed email.
-3. **Unhandled database errors:** an empty recipient makes `mailbox_id_for()` raise `ValidationError`, which the server does not catch, so the connection closes.
+2. **Interrupted uploads:** the sequence number is allocated when the email row is created, before the body arrives. If the client disconnects mid-upload, the connection error is not handled by the cleanup block, which only handles `EmailNotFoundError` and `EmailStateError`. The incomplete row stays in the database, its sequence number is never used by a completed email, and the row is hidden from `list` and `read`.
+3. **Unhandled errors:** a `SEND_EMAIL` metadata frame that is empty or too short makes `split_data()` raise `IndexError`, and an empty sender ID makes `mailbox_id_for()` raise `ValidationError`. Neither is inside a `try` block, so the connection closes. The shipped client never sends either. Database errors (`EmailDBError`) are not caught either.
 4. **No explicit frame-size enforcement:** `TransportClient.write_frame()` does not enforce `MAX_DATA_BYTES_PER_FRAME`; the client's own chunking keeps body frames within the limit.
 
 ## 7. Mailbox-header listing (`FETCH_HEADERS`)
@@ -212,7 +212,7 @@ The client parser is incremental: it keeps partial sequence, sender, subject, an
 READ_EMAIL (1 byte) || SESSION_ID (32 bytes) || SEQUENCE_TEXT (ASCII bytes)
 ```
 
-The client constructs the request from the text after the `read` command. The server parses it using `int(frame[33:])` and then looks up the email with `get_email()`.
+The client constructs the request from the text after the `read` command. The server parses it using `int(frame[33:])`, looks up the email with `get_email()`, and treats an email that is not finalized as not found.
 
 ### Successful response path
 
@@ -228,11 +228,11 @@ The client reads the display header and body frames until the terminator and pri
 
 ### Invalid-sequence response
 
-The server parses the sequence and calls `get_email()` before announcing a stream. If the text is not an integer, the number is out of range (zero, negative or too large), or no such email exists, the server sends `SESSION_VALIDATED` followed by `INVALID_SEQUENCE_NUMBER` and returns to its request loop. There is no stream to terminate. The client prints `sequence number is invalid.` and the connection remains usable.
+The server parses the sequence and calls `get_email()` before announcing a stream. If the text is not an integer, the number is out of range (zero, negative or too large), no such email exists, or the email has not been finalized, the server sends `SESSION_VALIDATED` followed by `INVALID_SEQUENCE_NUMBER` and returns to its request loop. There is no stream to terminate. The client prints `sequence number is invalid.` and the connection remains usable.
 
-### Unfinalized email issue
+### Unfinished emails
 
-`get_email()` does not check whether the email has been finalized, so a sequence number belonging to an in-flight or abandoned upload passes the lookup. The server sends `STREAMING_EMAIL_BODY` and the display header, then `iter_email_frames(..., require_completed=True)` raises `EmailStateError`. That exception is not handled, the response is never terminated, and the connection closes. The server should check `completed` before sending `STREAMING_EMAIL_BODY`.
+`get_email()` returns an email whose body has not been finalized, so the server checks `completed` itself. An unfinished email (an upload in progress or one that was interrupted) is treated like a missing one: the server replies `INVALID_SEQUENCE_NUMBER` before it sends any stream status. Unfinished emails are also left out of `list`.
 
 ## 9. Client commands
 
@@ -249,8 +249,8 @@ The CLI stores the session ID and the email ID returned by the successful login/
 
 ## 10. Error handling and remaining application work
 
-- The request handler does not map all failures into a defined response. These cases raise out of the handler and close the connection: an empty `LOGIN` or `REGISTER` frame (`IndexError` in `split_data()`), an empty email ID or password, an empty recipient (`ValidationError`), and an unknown session ID (`KeyError`).
-- Database exceptions other than the explicitly handled `AuthenticationError`, `DuplicateClientError`, `ClientNotFoundError`, `EmailNotFoundError` and `EmailStateError` can propagate out of the application handler.
+- Most invalid input returns an error response and leaves the connection open: empty `LOGIN` or `REGISTER` frames, empty credentials, an empty recipient, an unknown session ID, and an invalid or unfinished email sequence. Still unhandled: an empty or too-short `SEND_EMAIL` metadata frame (`IndexError`) and an empty sender ID (`ValidationError`), which close the connection.
+- Database exceptions other than the explicitly handled `AuthenticationError`, `DuplicateClientError`, `ClientNotFoundError`, `ValidationError` (register and send paths), `EmailNotFoundError` and `EmailStateError` can propagate out of the application handler. `EmailDBError` is not caught anywhere.
 - `list` returns at most the newest 50 completed messages; there is no pagination, so older messages cannot be listed.
 - The application has no rate limiting, account lockout, or general duplicate-request/idempotency mechanism.
 - Argon2id derivation runs in a worker thread and database calls are awaited through `aiosqlite`; neither blocks the event loop directly.

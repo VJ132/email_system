@@ -170,16 +170,16 @@ The server sends no confirmation after step 7, and an upload interrupted before 
 
 1. The client sends `READ_EMAIL || session_id || sequence_text`.
 2. The server validates the session and returns `SESSION_VALIDATED`.
-3. The server looks up the sequence. If it is invalid or not found, it returns `INVALID_SEQUENCE_NUMBER` and stops.
+3. The server looks up the sequence. If it is invalid, not found or not finalized, it returns `INVALID_SEQUENCE_NUMBER` and stops.
 4. Otherwise it returns `STREAMING_EMAIL_BODY`, a display header, then stored body frames in order, followed by a stream terminator.
 
-The lookup does not check whether the email is finalized, so reading an in-flight or abandoned email fails after the streaming status has been sent. See [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
+An email that is not finalized (an upload in progress or an interrupted one) is treated like a missing one. See [APPLICATION_LAYER.md](APPLICATION_LAYER.md).
 
 ## 6. Storage and runtime boundaries
 
 The database layer is asynchronous. The application awaits `EmailDatabase` methods directly. SQLite access goes through `aiosqlite`, which runs the `sqlite3` module on a background thread behind one connection guarded by an `asyncio.Lock`, and Argon2id derivation runs through `asyncio.to_thread`. Neither blocks the event loop directly.
 
-`EmailServer` and `TransportServer` each construct an `EmailDatabase` pointing to the same file. The transport instance is only used for a `close()` call after each connection; the application owns the database operations. The application's instance is never closed, which can keep the server process alive after Ctrl-C.
+`EmailServer` owns the only `EmailDatabase`; the transport layer does not create one. The shutdown path in `start_serving()` is meant to close it, but it does not run successfully on Python 3.12 (see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)), so the process can stay alive after Ctrl-C.
 
 The database path is `src/server/database/storage/email_system.db`. The parent `storage` directory must exist before the first request; the database class does not create missing parent directories.
 

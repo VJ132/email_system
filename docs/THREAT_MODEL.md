@@ -26,7 +26,7 @@ The SQLite database contains plaintext account identifiers and message content, 
 
 The intended transport threat model considers an attacker who can observe, delay, inject, replay, reorder, modify, truncate, or drop TCP traffic. Signatures, KEM, X25519, HKDF, HMAC, and AEAD are used to authenticate handshake payloads and protect record data, subject to the protocol and implementation limitations below.
 
-Replay of a recorded handshake is addressed by a server-chosen 32-byte value (`handshake_ctx`) that is included in every handshake signature and key derivation. In testing, replaying captured client handshake bytes against a live server was rejected, and the existing session was not affected. This is an observed behavior of the current code, not a formal proof.
+Replay of a recorded handshake is addressed by a server-chosen 32-byte value (`handshake_ctx`) that is included in every handshake signature and key derivation. In testing, replaying captured client handshake bytes against a live server was rejected, and the existing session was not affected. This is an observed behavior of the current code, not a formal proof. The test suite in `tests/` repeats this check and also flips a bit in every handshake field in both directions; see [TESTS.md](../tests/TESTS.md).
 
 The implementation does not attempt to guarantee availability against an attacker who can block traffic, hold connections open, exhaust CPU/memory, or consume storage.
 
@@ -60,7 +60,7 @@ When the client has no stored server public key, it accepts the key sent over th
 
 ### No explicit key confirmation or full transcript binding
 
-The implementation signs individual public keys and handshake-value payloads with ML-DSA context strings that include the per-connection `handshake_ctx`, and mixes `handshake_ctx` into every HKDF derivation. This ties the messages to one connection. It does not send a transcript-bound Finished message or perform explicit key confirmation, and the full ordered transcript is not bound into a final confirmation value. Protocol version negotiation and downgrade handling are not specified.
+The implementation signs individual public keys and handshake-value payloads with ML-DSA context strings that include the per-connection `handshake_ctx`, and mixes `handshake_ctx` into every HKDF derivation. This ties the messages to one connection. It does not send a transcript-bound Finished message or perform explicit key confirmation, and the full ordered transcript is not bound into a final confirmation value. The client returns success without waiting for a reply from the server, so a rejected handshake is only noticed on its first read, and the client accepts a replayed server transcript (an unusable channel, since an attacker cannot produce valid HMACs). Protocol version negotiation and downgrade handling are not specified.
 
 ### Server KEM and X25519 keys are generated per handshake
 
@@ -78,7 +78,7 @@ Directional counters are 64 bytes, incremented as big-endian integers, and authe
 
 ### Frame-size and availability controls
 
-The 24-bit header limits its declared encrypted body length. The configured maximum plaintext frame payload is 16,777,199 bytes. The record `write_frame()` does not enforce that maximum or fragment large payloads; the client's body sender and the server's header-listing code split data to that size themselves. Handshake and record reads have no explicit deadlines. The server also writes a client's registration record to disk before the client has proved possession of the matching private key. The application does not impose comprehensive per-account, per-connection, or aggregate storage limits.
+The 24-bit header limits its declared encrypted body length. The configured maximum plaintext frame payload is 16,777,199 bytes. The record `write_frame()` does not enforce that maximum or fragment large payloads; the client's body sender and the server's header-listing code split data to that size themselves. A payload over the limit raises `OverflowError` after the sending counter has already advanced, so every later frame on that session fails authentication. Handshake and record reads have no explicit deadlines. The server also writes a client's registration record to disk before the client has proved possession of the matching private key. The application does not impose comprehensive per-account, per-connection, or aggregate storage limits.
 
 ### Key-file handling
 
@@ -102,7 +102,7 @@ A registered ML-DSA device identity is not linked to an application account. Any
 
 ### Session properties
 
-Application session IDs are 32 bytes and are stored in an in-memory dictionary with a nominal 24-hour monotonic-clock expiry. The server checks sessions on send, list, and read requests. Sessions are lost on restart, are not bound to a transport token or TCP connection, and are not explicitly removed on disconnect. There is no logout request or session refresh protocol. A request carrying a session ID the server has never issued raises an unhandled `KeyError` and closes the connection instead of returning `SESSION_EXPIRED`.
+Application session IDs are 32 bytes and are stored in an in-memory dictionary with a nominal 24-hour monotonic-clock expiry. The server checks sessions on send, list, and read requests. Sessions are lost on restart, are not bound to a transport token or TCP connection, and are not explicitly removed on disconnect. There is no logout request or session refresh protocol. A request carrying a session ID the server has never issued is treated as expired and returns `SESSION_EXPIRED`.
 
 ### Sender identity is checked against the session
 
@@ -114,14 +114,15 @@ The following behaviors were verified against the current code:
 
 - An unknown recipient returns `NON_EXISTENT_PEER`; both sides return to their request loops and the connection stays usable.
 - An invalid or missing sequence number returns `INVALID_SEQUENCE_NUMBER` immediately after `SESSION_VALIDATED`, with no stream to terminate.
+- An email that is not finalized is treated as missing and returns `INVALID_SEQUENCE_NUMBER`.
+- Empty `LOGIN` and `REGISTER` frames, empty credentials, an empty recipient and unknown session IDs return error responses and leave the connection usable.
 - The client splits message bodies by encoded byte length.
 
 Remaining issues:
 
 - The client prints `sent!` after writing the body-stream terminator; it does not receive a server-side finalization acknowledgement.
-- `READ_EMAIL` can address an email whose body is not finalized. The server sends `STREAMING_EMAIL_BODY` and the header, then fails and closes the connection.
-- If a client disconnects during an upload, the incomplete email row and its allocated sequence number are not cleaned up.
-- Invalid input that reaches the database layer (an empty recipient, an empty email ID or password at registration) raises an unhandled `ValidationError` and closes the connection.
+- If a client disconnects during an upload, the incomplete email row and its allocated sequence number are not cleaned up. The row is hidden from `list` and `read`.
+- A `SEND_EMAIL` metadata frame that is empty or too short, or an empty sender ID, raises an unhandled exception and closes the connection. Database errors (`EmailDBError`) are not caught by the handler.
 
 These issues affect correctness and availability. They should be fixed before the application is used with untrusted clients.
 
@@ -159,10 +160,10 @@ The current source does not provide:
 ## 9. Minimum hardening priorities
 
 1. Implement a transcript-bound handshake confirmation, protocol versioning, and independently verified server identity provisioning; review the complete key lifecycle.
-2. Add request-level error handling so invalid input and unknown sessions return error responses instead of closing the connection.
-3. Finish the send/read hardening: acknowledge finalization, refuse to stream unfinalized emails, and clean up interrupted uploads.
-4. Add frame-size enforcement, stream/read deadlines, counter-use limits, and a documented AES-GCM nonce-use policy.
+2. Return error responses for the remaining malformed requests and database errors instead of closing the connection.
+3. Finish the send hardening: acknowledge finalization and clean up interrupted uploads.
+4. Add frame-size enforcement (before the counter advances), stream/read deadlines, counter-use limits, and a documented AES-GCM nonce-use policy.
 5. Harden key-file permissions and rotation; distinguish a missing key file from a read error; exclude all key directories from distributable archives.
 6. Add rate limits and request quotas, and require proof of key possession before persisting a client registration.
 7. Decide whether messages require at-rest encryption or recipient-only end-to-end encryption.
-8. Add automated tests and obtain independent cryptographic and implementation review before handling sensitive data.
+8. Extend the automated tests to the application layer and obtain independent cryptographic and implementation review before handling sensitive data.
